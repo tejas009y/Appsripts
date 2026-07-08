@@ -1,0 +1,1548 @@
+<script>
+/* =========================================================================
+   CORE INFRASTRUCTURE
+   ========================================================================= */
+
+const API = {
+  call(action, payload) {
+    return new Promise((resolve, reject) => {
+      google.script.run
+        .withSuccessHandler(res => {
+          if (res && res.ok) resolve(res.data);
+          else reject(new Error((res && res.error) || 'Unknown server error'));
+        })
+        .withFailureHandler(err => reject(new Error(err.message || String(err))))
+        .callServer(action, payload || {});
+    });
+  }
+};
+
+const State = {
+  products: [], outlets: [], suppliers: [], vehicles: [],
+  async refreshLookups() {
+    const [products, outlets, suppliers, vehicles] = await Promise.all([
+      API.call('product.list', { status: 'ACTIVE' }),
+      API.call('outlet.list', { status: 'ACTIVE' }),
+      API.call('supplier.list', { status: 'ACTIVE' }),
+      API.call('vehicle.list', { status: 'ACTIVE' })
+    ]);
+    this.products = products; this.outlets = outlets; this.suppliers = suppliers; this.vehicles = vehicles;
+  }
+};
+
+function fmtMoney(n) {
+  const v = Number(n || 0);
+  return '₹' + v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function fmtNum(n) { return Number(n || 0).toLocaleString('en-IN'); }
+function fmtDate(d) {
+  if (!d) return '';
+  const dt = new Date(d);
+  if (isNaN(dt.getTime())) return String(d);
+  return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+function todayIso() {
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+function esc(s) {
+  return String(s === undefined || s === null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function debounce(fn, ms) {
+  let t; return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
+}
+
+function toast(message, type) {
+  const el = document.getElementById('toast');
+  el.textContent = message;
+  el.className = 'toast show' + (type ? ' ' + type : '');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.className = 'toast'; }, 4200);
+}
+function showError(err) { toast(err.message || String(err), 'error'); console.error(err); }
+
+function pill(text, tone) { return `<span class="pill pill-${tone}">${esc(text)}</span>`; }
+function statusPill(status) {
+  const s = String(status || '').toUpperCase();
+  if (['PAID', 'CLEARED', 'ACTIVE', 'OK', 'CLOSED'].includes(s)) return pill(s, 'green');
+  if (['UNPAID', 'RETURNED', 'INACTIVE', 'NEGATIVE'].includes(s)) return pill(s, 'red');
+  if (['PARTIAL', 'PENDING', 'DEPOSITED', 'RECEIVED', 'LOW STOCK'].includes(s)) return pill(s, 'amber');
+  if (['DRAFT'].includes(s)) return pill(s, 'grey');
+  return pill(s || '-', 'blue');
+}
+
+/* ---------- Smart-search typeahead (replaces giant <select> pickers) ----------
+   Used everywhere a Product/Outlet/Supplier needs picking. Debounced server
+   search via SmartSearchService (tokenized, multi-field prefix matching --
+   e.g. "SM CH 10" -> Brand "Smoodh" + Category "Chocolate" + MRP "10") so the
+   dropdown never has to hold 139 product options or 1,356 outlet options in
+   the DOM at once. */
+function Typeahead(container, opts) {
+  // opts: { searchAction: 'search.products'|'search.outlets'|'search.suppliers',
+  //         renderResult(record) -> html, renderSelected(record) -> text,
+  //         onSelect(record), placeholder }
+  let selected = null;
+  container.innerHTML = `
+    <div style="position:relative">
+      <input class="ta-input" placeholder="${esc(opts.placeholder || 'Type to search…')}" autocomplete="off">
+      <div class="ta-results" style="display:none"></div>
+    </div>`;
+  const input = container.querySelector('.ta-input');
+  const results = container.querySelector('.ta-results');
+
+  async function runSearch(q) {
+    if (!q || q.length < 1) { results.style.display = 'none'; results.innerHTML = ''; return; }
+    try {
+      const matches = await API.call(opts.searchAction, { query: q, limit: 8 });
+      if (!matches.length) {
+        results.innerHTML = `<div class="ta-empty">No match for "${esc(q)}"</div>`;
+      } else {
+        results.innerHTML = matches.map((m, i) => `<div class="ta-item" data-idx="${i}">${opts.renderResult(m)}</div>`).join('');
+        results.querySelectorAll('.ta-item').forEach((el, i) => el.addEventListener('click', () => selectRecord(matches[i])));
+      }
+      results.style.display = 'block';
+    } catch (e) { showError(e); }
+  }
+  function selectRecord(record) {
+    selected = record;
+    input.value = opts.renderSelected(record);
+    results.style.display = 'none';
+    if (opts.onSelect) opts.onSelect(record);
+  }
+  input.addEventListener('input', debounce(() => { selected = null; runSearch(input.value.trim()); }, 180));
+  input.addEventListener('focus', () => { if (input.value.trim() && !selected) runSearch(input.value.trim()); });
+  document.addEventListener('click', (e) => { if (!container.contains(e.target)) results.style.display = 'none'; });
+
+  return {
+    getSelected: () => selected,
+    clear: () => { selected = null; input.value = ''; results.style.display = 'none'; },
+    setSelected: (record) => selectRecord(record)
+  };
+}
+
+/* ---------- Generic paginated / searchable data table ---------- */
+function DataTable(opts) {
+  // opts: { rows, columns:[{key,label,align,render(row)}], pageSize, searchFields:[], rowActions(row) -> html, emptyText }
+  let page = 0;
+  let query = '';
+  const pageSize = opts.pageSize || 25;
+
+  function filteredRows() {
+    if (!query) return opts.rows;
+    const q = query.toLowerCase();
+    const fields = opts.searchFields || Object.keys(opts.rows[0] || {});
+    return opts.rows.filter(r => fields.some(f => String(r[f] || '').toLowerCase().includes(q)));
+  }
+
+  function render(container) {
+    const rows = filteredRows();
+    const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
+    page = Math.min(page, totalPages - 1);
+    const pageRows = rows.slice(page * pageSize, page * pageSize + pageSize);
+
+    const thead = `<tr>${opts.columns.map(c => `<th style="${c.align === 'right' ? 'text-align:right' : ''}">${esc(c.label)}</th>`).join('')}${opts.rowActions ? '<th></th>' : ''}</tr>`;
+    const tbody = pageRows.length ? pageRows.map(row => {
+      const cells = opts.columns.map(c => {
+        const val = c.render ? c.render(row) : esc(row[c.key]);
+        return `<td class="${c.align === 'right' ? 'num' : ''}">${val}</td>`;
+      }).join('');
+      const actions = opts.rowActions ? `<td class="num">${opts.rowActions(row)}</td>` : '';
+      return `<tr>${cells}${actions}</tr>`;
+    }).join('') : `<tr><td colspan="${opts.columns.length + 1}"><div class="empty-state">${esc(opts.emptyText || 'No records found')}</div></td></tr>`;
+
+    container.innerHTML = `
+      <div class="panel-row">
+        <input class="search-input" style="width:280px" placeholder="Search ${rows.length} record(s)..." value="${esc(query)}" data-role="dt-search"/>
+        <div style="color:var(--text-faint);font-size:12px">Page ${page + 1} of ${totalPages} &middot; ${rows.length} total</div>
+      </div>
+      <div class="table-wrap"><table class="data-table"><thead>${thead}</thead><tbody>${tbody}</tbody></table></div>
+      <div class="panel-row" style="margin-top:10px;margin-bottom:0">
+        <div></div>
+        <div style="display:flex;gap:6px">
+          <button class="btn btn-sm" data-role="dt-prev" ${page === 0 ? 'disabled' : ''}>&larr; Prev</button>
+          <button class="btn btn-sm" data-role="dt-next" ${page >= totalPages - 1 ? 'disabled' : ''}>Next &rarr;</button>
+        </div>
+      </div>`;
+
+    container.querySelector('[data-role="dt-search"]').addEventListener('input', debounce(e => {
+      query = e.target.value; page = 0; render(container);
+    }, 200));
+    const prev = container.querySelector('[data-role="dt-prev"]');
+    const next = container.querySelector('[data-role="dt-next"]');
+    if (prev) prev.addEventListener('click', () => { page--; render(container); });
+    if (next) next.addEventListener('click', () => { page++; render(container); });
+  }
+
+  return { render };
+}
+
+/* ---------- Modal ---------- */
+function openModal(title, bodyHtml, onMount) {
+  let backdrop = document.getElementById('modalBackdrop');
+  if (!backdrop) {
+    backdrop = document.createElement('div');
+    backdrop.id = 'modalBackdrop';
+    backdrop.className = 'modal-backdrop';
+    document.body.appendChild(backdrop);
+    backdrop.addEventListener('click', e => { if (e.target === backdrop) closeModal(); });
+  }
+  backdrop.innerHTML = `<div class="modal">
+      <div class="panel-row"><h2 class="section-title" style="margin:0">${esc(title)}</h2>
+        <button class="btn btn-sm" id="modalCloseBtn">✕</button></div>
+      <div id="modalBody">${bodyHtml}</div>
+    </div>`;
+  backdrop.classList.add('show');
+  document.getElementById('modalCloseBtn').addEventListener('click', closeModal);
+  if (onMount) onMount(document.getElementById('modalBody'));
+}
+function closeModal() {
+  const backdrop = document.getElementById('modalBackdrop');
+  if (backdrop) backdrop.classList.remove('show');
+}
+</script>
+
+<script>
+/* =========================================================================
+   ROUTER
+   ========================================================================= */
+const Views = {}; // populated by each view module below: Views.dashboard = async () => html
+
+const Router = {
+  current: 'dashboard',
+  async navigate(view) {
+    this.current = view;
+    document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+    const titles = {
+      dashboard: 'Dashboard', products: 'Product Master', suppliers: 'Supplier Master',
+      outlets: 'Outlet Master', vehicles: 'Vehicle Master', purchase: 'Purchase',
+      sales: 'Sales / Billing', logistics: 'Logistics', finance: 'Payments & Cheques',
+      reports: 'Reports', importData: 'Data Import', archive: 'Archive — May–June Sales'
+    };
+    document.getElementById('viewTitle').textContent = titles[view] || view;
+    const el = document.getElementById('view');
+    el.innerHTML = '<div class="empty-state">Loading…</div>';
+    try {
+      const renderFn = Views[view];
+      if (!renderFn) { el.innerHTML = `<div class="empty-state">View not found: ${esc(view)}</div>`; return; }
+      await renderFn(el);
+    } catch (err) {
+      el.innerHTML = `<div class="empty-state">Failed to load view.<br>${esc(err.message)}</div>`;
+      showError(err);
+    }
+  }
+};
+
+document.addEventListener('DOMContentLoaded', () => {
+  document.querySelectorAll('.nav-item').forEach(btn => {
+    btn.addEventListener('click', () => Router.navigate(btn.dataset.view));
+  });
+  setInterval(() => {
+    document.getElementById('clock').textContent = new Date().toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
+  }, 1000);
+  Router.navigate('dashboard');
+});
+</script>
+
+<script>
+/* =========================================================================
+   DASHBOARD VIEW
+   ========================================================================= */
+Views.dashboard = async (el) => {
+  const k = await API.call('dashboard.kpis');
+  const trend = await API.call('dashboard.salesTrend', { days: 14 });
+  const maxTrend = Math.max(1, ...trend.map(t => t.total));
+
+  el.innerHTML = `
+    <div class="kpi-grid">
+      <div class="kpi-card accent">
+        <div class="kpi-label">Today's Sales</div>
+        <div class="kpi-value">${fmtMoney(k.salesToday.invoiceTotal)}</div>
+        <div class="kpi-sub">${k.salesToday.invoices} invoice(s)</div>
+      </div>
+      <div class="kpi-card good">
+        <div class="kpi-label">Collected Today</div>
+        <div class="kpi-value">${fmtMoney(k.collectionsToday.total)}</div>
+        <div class="kpi-sub">Cash ${fmtMoney(k.collectionsToday.cash)} · Online ${fmtMoney(k.collectionsToday.online)} · Cheque ${fmtMoney(k.collectionsToday.cheque)}</div>
+      </div>
+      <div class="kpi-card warn">
+        <div class="kpi-label">Total Receivable</div>
+        <div class="kpi-value">${fmtMoney(k.receivable)}</div>
+        <div class="kpi-sub">Across ${k.outletCount} outlets</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Total Payable</div>
+        <div class="kpi-value">${fmtMoney(k.payable)}</div>
+        <div class="kpi-sub">Across ${k.supplierCount} suppliers</div>
+      </div>
+      <div class="kpi-card ${k.lowStockCount > 0 ? 'danger' : 'good'}">
+        <div class="kpi-label">Low Stock SKUs</div>
+        <div class="kpi-value">${k.lowStockCount}</div>
+        <div class="kpi-sub">of ${k.productCount} active products</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Cheques Pending</div>
+        <div class="kpi-value">${k.chequesPendingDeposit + k.chequesPendingClearance}</div>
+        <div class="kpi-sub">${k.chequesPendingDeposit} to deposit · ${k.chequesPendingClearance} to clear</div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="panel">
+        <h2 class="section-title" style="margin-top:0">Sales — Last 14 Days</h2>
+        <div style="display:flex;align-items:flex-end;gap:4px;height:140px;padding-top:10px">
+          ${trend.map(t => `
+            <div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px" title="${t.date}: ${fmtMoney(t.total)}">
+              <div style="width:100%;background:var(--accent);border-radius:3px 3px 0 0;height:${Math.max(2, (t.total / maxTrend) * 110)}px"></div>
+              <div style="font-size:9px;color:var(--text-faint)">${t.date.slice(8)}</div>
+            </div>`).join('')}
+        </div>
+      </div>
+      <div class="panel">
+        <h2 class="section-title" style="margin-top:0">Top Outstanding Outlets</h2>
+        ${k.topOutstandingOutlets.length ? `
+          <table class="data-table">
+            <thead><tr><th>Outlet</th><th style="text-align:right">Outstanding</th></tr></thead>
+            <tbody>${k.topOutstandingOutlets.map(o => `<tr><td>${esc(o.name)}</td><td class="num">${fmtMoney(o.outstanding)}</td></tr>`).join('')}</tbody>
+          </table>` : '<div class="empty-state">No outstanding balances 🎉</div>'}
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-row">
+        <h2 class="section-title" style="margin:0">End of Day</h2>
+        <button class="btn btn-primary btn-sm" id="btnSnapshot">Save Today's Snapshot</button>
+      </div>
+      <p class="page-sub" style="margin:0">Archives today's KPI numbers to the Dashboard sheet for a permanent, printable daily record.</p>
+    </div>
+  `;
+  document.getElementById('btnSnapshot').addEventListener('click', async () => {
+    try { await API.call('dashboard.snapshot'); toast('Snapshot saved', 'success'); }
+    catch (e) { showError(e); }
+  });
+};
+</script>
+<script>
+/* =========================================================================
+   PRODUCT MASTER VIEW
+   ========================================================================= */
+Views.products = async (el) => {
+  const rows = await API.call('product.list', {});
+  el.innerHTML = `
+    <div class="panel">
+      <div class="panel-row">
+        <div>
+          <h1 class="page-title">Product Master</h1>
+          <p class="page-sub" style="margin:0">${rows.length} SKUs · GST-aware pricing with live stock</p>
+        </div>
+        <button class="btn btn-primary" id="btnNewProduct">+ New Product</button>
+      </div>
+      <div id="productTable"></div>
+    </div>
+  `;
+  const table = DataTable({
+    rows, pageSize: 25, searchFields: ['SKU_CODE', 'Product Name', 'Brand', 'Category', 'HSN'],
+    columns: [
+      { key: 'SKU_CODE', label: 'SKU Code' },
+      { key: 'Product Name', label: 'Product' },
+      { key: 'Brand', label: 'Brand' },
+      { key: 'Category', label: 'Category' },
+      { key: 'GST%', label: 'GST%', align: 'right', render: r => r['GST%'] + '%' },
+      { key: 'MRP', label: 'MRP', align: 'right', render: r => fmtMoney(r['MRP']) },
+      { key: 'Standard Sale Rate (Including Tax)', label: 'Sale Rate', align: 'right', render: r => fmtMoney(r['Standard Sale Rate (Including Tax)']) },
+      { key: 'Status', label: 'Status', render: r => statusPill(r['Status']) }
+    ],
+    rowActions: r => `<button class="btn btn-sm" data-edit="${esc(r['SKU_ID'])}">Edit</button>`
+  });
+  table.render(document.getElementById('productTable'));
+
+  document.getElementById('productTable').addEventListener('click', e => {
+    const id = e.target.dataset.edit; if (id) openProductForm(rows.find(r => r['SKU_ID'] === id));
+  });
+  document.getElementById('btnNewProduct').addEventListener('click', () => openProductForm(null));
+};
+
+function openProductForm(product) {
+  const p = product || {};
+  openModal(product ? 'Edit Product' : 'New Product', `
+    <form id="productForm">
+      <div class="form-grid cols-2">
+        <div class="field"><label class="field-label">Product Name *</label><input name="Product Name" required value="${esc(p['Product Name'])}"></div>
+        <div class="field"><label class="field-label">Brand *</label><input name="Brand" required value="${esc(p['Brand'])}"></div>
+        <div class="field"><label class="field-label">Category *</label><input name="Category" required value="${esc(p['Category'])}"></div>
+        <div class="field"><label class="field-label">Package Type *</label><input name="Package Type" required value="${esc(p['Package Type'])}"></div>
+        <div class="field"><label class="field-label">Net Qty (ml/gm) *</label><input name="Net Qty" required value="${esc(p['Net Qty'])}"></div>
+        <div class="field"><label class="field-label">Units / Case *</label><input type="number" name="Units/Case" required value="${esc(p['Units/Case'] || 12)}"></div>
+        <div class="field"><label class="field-label">HSN Code *</label><input name="HSN" required value="${esc(p['HSN'])}"></div>
+        <div class="field"><label class="field-label">GST% *</label>
+          <select name="GST%" required>${[0, 5, 12, 18, 28, 40].map(g => `<option value="${g}" ${Number(p['GST%']) === g ? 'selected' : ''}>${g}%</option>`).join('')}</select>
+        </div>
+        <div class="field"><label class="field-label">MRP (₹) *</label><input type="number" step="0.01" name="MRP" required value="${esc(p['MRP'])}"></div>
+        <div class="field"><label class="field-label">Landing Rate Incl. Tax (₹)</label><input type="number" step="0.01" name="Landing Rate (Including Tax)" value="${esc(p['Landing Rate (Including Tax)'])}"></div>
+        <div class="field"><label class="field-label">Standard Sale Rate Incl. Tax (₹) *</label><input type="number" step="0.01" name="Standard Sale Rate (Including Tax)" required value="${esc(p['Standard Sale Rate (Including Tax)'])}"></div>
+        <div class="field"><label class="field-label">Status</label>
+          <select name="Status"><option ${p['Status'] !== 'INACTIVE' ? 'selected' : ''}>ACTIVE</option><option ${p['Status'] === 'INACTIVE' ? 'selected' : ''}>INACTIVE</option></select>
+        </div>
+      </div>
+      <div class="panel-row" style="margin-top:18px;margin-bottom:0">
+        <div>${product ? `<button type="button" class="btn btn-danger btn-sm" id="btnDeleteProduct">Delete</button>` : ''}</div>
+        <div style="display:flex;gap:8px">
+          <button type="button" class="btn" id="btnCancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">${product ? 'Save Changes' : 'Create Product'}</button>
+        </div>
+      </div>
+    </form>
+  `, (body) => {
+    body.querySelector('#btnCancel').addEventListener('click', closeModal);
+    if (product) body.querySelector('#btnDeleteProduct').addEventListener('click', async () => {
+      if (!confirm('Delete this product? This cannot be undone.')) return;
+      try { await API.call('product.delete', { skuId: p['SKU_ID'] }); toast('Product deleted', 'success'); closeModal(); Router.navigate('products'); }
+      catch (e) { showError(e); }
+    });
+    body.querySelector('#productForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const data = Object.fromEntries(new FormData(e.target).entries());
+      if (product) data['SKU_ID'] = p['SKU_ID'];
+      try {
+        await API.call('product.save', data);
+        toast('Product saved', 'success'); closeModal(); Router.navigate('products');
+      } catch (err) { showError(err); }
+    });
+  });
+}
+</script>
+
+<script>
+/* =========================================================================
+   SUPPLIER MASTER VIEW
+   ========================================================================= */
+Views.suppliers = async (el) => {
+  const rows = await API.call('supplier.list', {});
+  el.innerHTML = `
+    <div class="panel">
+      <div class="panel-row">
+        <div><h1 class="page-title">Supplier Master</h1><p class="page-sub" style="margin:0">${rows.length} suppliers</p></div>
+        <button class="btn btn-primary" id="btnNewSupplier">+ New Supplier</button>
+      </div>
+      <div id="supplierTable"></div>
+    </div>`;
+  const table = DataTable({
+    rows, pageSize: 25, searchFields: ['Supplier Name', 'GSTIN', 'City', 'Phone'],
+    columns: [
+      { key: 'Supplier Name', label: 'Supplier' },
+      { key: 'GSTIN', label: 'GSTIN' },
+      { key: 'City', label: 'City' },
+      { key: 'Phone', label: 'Phone' },
+      { key: 'Credit Days', label: 'Credit Days', align: 'right' },
+      { key: 'Outstanding', label: 'Payable', align: 'right', render: r => fmtMoney(r['Outstanding']) },
+      { key: 'Status', label: 'Status', render: r => statusPill(r['Status']) }
+    ],
+    rowActions: r => `<button class="btn btn-sm" data-ledger="${esc(r['SUPPLIER_ID'])}">Ledger</button> <button class="btn btn-sm" data-edit="${esc(r['SUPPLIER_ID'])}">Edit</button>`
+  });
+  table.render(document.getElementById('supplierTable'));
+  document.getElementById('supplierTable').addEventListener('click', e => {
+    const id = e.target.dataset.edit; if (id) openSupplierForm(rows.find(r => r['SUPPLIER_ID'] === id));
+    const ledgerId = e.target.dataset.ledger; if (ledgerId) openSupplierLedger(rows.find(r => r['SUPPLIER_ID'] === ledgerId));
+  });
+  document.getElementById('btnNewSupplier').addEventListener('click', () => openSupplierForm(null));
+};
+
+function openSupplierForm(supplier) {
+  const s = supplier || {};
+  openModal(supplier ? 'Edit Supplier' : 'New Supplier', `
+    <form id="supplierForm">
+      <div class="form-grid cols-2">
+        <div class="field"><label class="field-label">Supplier Name *</label><input name="Supplier Name" required value="${esc(s['Supplier Name'])}"></div>
+        <div class="field"><label class="field-label">GSTIN</label><input name="GSTIN" value="${esc(s['GSTIN'])}" placeholder="e.g. 24AGHPP8805F1ZC"></div>
+        <div class="field"><label class="field-label">Contact Person</label><input name="Contact Person" value="${esc(s['Contact Person'])}"></div>
+        <div class="field"><label class="field-label">Phone</label><input name="Phone" value="${esc(s['Phone'])}"></div>
+        <div class="field"><label class="field-label">City</label><input name="City" value="${esc(s['City'])}"></div>
+        <div class="field"><label class="field-label">State</label><input name="State" value="${esc(s['State'])}"></div>
+        <div class="field"><label class="field-label">Credit Days</label><input type="number" name="Credit Days" value="${esc(s['Credit Days'] || 0)}"></div>
+        <div class="field"><label class="field-label">Status</label>
+          <select name="Status"><option ${s['Status'] !== 'INACTIVE' ? 'selected' : ''}>ACTIVE</option><option ${s['Status'] === 'INACTIVE' ? 'selected' : ''}>INACTIVE</option></select>
+        </div>
+        <div class="field" style="grid-column:1/-1"><label class="field-label">Address</label><input name="Address" value="${esc(s['Address'])}"></div>
+      </div>
+      <div class="field-hint">GSTIN's first 2 digits decide CGST+SGST (same state as Swadraj Agencies) vs IGST (different state) automatically on every purchase.</div>
+      <div class="panel-row" style="margin-top:18px;margin-bottom:0">
+        <div>${supplier ? `<button type="button" class="btn btn-danger btn-sm" id="btnDeleteSupplier">Delete</button>` : ''}</div>
+        <div style="display:flex;gap:8px">
+          <button type="button" class="btn" id="btnCancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">${supplier ? 'Save Changes' : 'Create Supplier'}</button>
+        </div>
+      </div>
+    </form>
+  `, (body) => {
+    body.querySelector('#btnCancel').addEventListener('click', closeModal);
+    if (supplier) body.querySelector('#btnDeleteSupplier').addEventListener('click', async () => {
+      if (!confirm('Delete this supplier?')) return;
+      try { await API.call('supplier.delete', { id: s['SUPPLIER_ID'] }); toast('Supplier deleted', 'success'); closeModal(); Router.navigate('suppliers'); }
+      catch (e) { showError(e); }
+    });
+    body.querySelector('#supplierForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const data = Object.fromEntries(new FormData(e.target).entries());
+      if (supplier) data['SUPPLIER_ID'] = s['SUPPLIER_ID'];
+      try { await API.call('supplier.save', data); toast('Supplier saved', 'success'); closeModal(); Router.navigate('suppliers'); }
+      catch (err) { showError(err); }
+    });
+  });
+}
+</script>
+<script>
+/* =========================================================================
+   OUTLET MASTER VIEW
+   ========================================================================= */
+Views.outlets = async (el) => {
+  const rows = await API.call('outlet.list', {});
+  el.innerHTML = `
+    <div class="panel">
+      <div class="panel-row">
+        <div><h1 class="page-title">Outlet Master</h1><p class="page-sub" style="margin:0">${rows.length} outlets</p></div>
+        <button class="btn btn-primary" id="btnNewOutlet">+ New Outlet</button>
+      </div>
+      <div id="outletTable"></div>
+    </div>`;
+  const table = DataTable({
+    rows, pageSize: 30, searchFields: ['Outlet Code', 'Outlet Name', 'Beat', 'Route', 'Phone', 'Salesman'],
+    columns: [
+      { key: 'Outlet Code', label: 'Code' },
+      { key: 'Outlet Name', label: 'Outlet' },
+      { key: 'Beat', label: 'Beat' },
+      { key: 'Phone', label: 'Phone' },
+      { key: 'Credit Limit', label: 'Credit Limit', align: 'right', render: r => fmtMoney(r['Credit Limit']) },
+      { key: 'Outstanding', label: 'Outstanding', align: 'right', render: r => `${fmtMoney(r['Outstanding'])} ${r['Over Credit Limit'] ? pill('OVER LIMIT', 'red') : ''}` },
+      { key: 'Status', label: 'Status', render: r => statusPill(r['Status']) }
+    ],
+    rowActions: r => `<button class="btn btn-sm" data-ledger="${esc(r['OUTLET_ID'])}">Ledger</button> <button class="btn btn-sm" data-edit="${esc(r['OUTLET_ID'])}">Edit</button>`
+  });
+  table.render(document.getElementById('outletTable'));
+  document.getElementById('outletTable').addEventListener('click', e => {
+    const editId = e.target.dataset.edit; if (editId) openOutletForm(rows.find(r => r['OUTLET_ID'] === editId));
+    const ledgerId = e.target.dataset.ledger; if (ledgerId) openOutletLedger(rows.find(r => r['OUTLET_ID'] === ledgerId));
+  });
+  document.getElementById('btnNewOutlet').addEventListener('click', () => openOutletForm(null));
+};
+
+function openOutletForm(outlet) {
+  const o = outlet || {};
+  openModal(outlet ? 'Edit Outlet' : 'New Outlet', `
+    <form id="outletForm">
+      <div class="form-grid cols-2">
+        <div class="field"><label class="field-label">Outlet Name *</label><input name="Outlet Name" required value="${esc(o['Outlet Name'])}"></div>
+        <div class="field"><label class="field-label">Beat / Route</label><input name="Beat" value="${esc(o['Beat'])}"></div>
+        <div class="field"><label class="field-label">Owner</label><input name="Owner" value="${esc(o['Owner'])}"></div>
+        <div class="field"><label class="field-label">Phone</label><input name="Phone" value="${esc(o['Phone'])}"></div>
+        <div class="field"><label class="field-label">GSTIN</label><input name="GSTIN" value="${esc(o['GSTIN'])}"></div>
+        <div class="field"><label class="field-label">Credit Limit (₹)</label><input type="number" name="Credit Limit" value="${esc(o['Credit Limit'] || 5000)}"></div>
+        <div class="field"><label class="field-label">Salesman</label><input name="Salesman" value="${esc(o['Salesman'])}"></div>
+        <div class="field"><label class="field-label">Status</label>
+          <select name="Status"><option ${o['Status'] !== 'INACTIVE' ? 'selected' : ''}>ACTIVE</option><option ${o['Status'] === 'INACTIVE' ? 'selected' : ''}>INACTIVE</option></select>
+        </div>
+        <div class="field" style="grid-column:1/-1"><label class="field-label">Address</label><input name="Address" value="${esc(o['Address'])}"></div>
+      </div>
+      <div class="panel-row" style="margin-top:18px;margin-bottom:0">
+        <div>${outlet ? `<button type="button" class="btn btn-danger btn-sm" id="btnDeleteOutlet">Delete</button>` : ''}</div>
+        <div style="display:flex;gap:8px">
+          <button type="button" class="btn" id="btnCancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">${outlet ? 'Save Changes' : 'Create Outlet'}</button>
+        </div>
+      </div>
+    </form>
+  `, (body) => {
+    body.querySelector('#btnCancel').addEventListener('click', closeModal);
+    if (outlet) body.querySelector('#btnDeleteOutlet').addEventListener('click', async () => {
+      if (!confirm('Delete this outlet?')) return;
+      try { await API.call('outlet.delete', { id: o['OUTLET_ID'] }); toast('Outlet deleted', 'success'); closeModal(); Router.navigate('outlets'); }
+      catch (e) { showError(e); }
+    });
+    body.querySelector('#outletForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const data = Object.fromEntries(new FormData(e.target).entries());
+      if (outlet) data['OUTLET_ID'] = o['OUTLET_ID'];
+      try { await API.call('outlet.save', data); toast('Outlet saved', 'success'); closeModal(); Router.navigate('outlets'); }
+      catch (err) { showError(err); }
+    });
+  });
+}
+
+async function openOutletLedger(outlet) {
+  const ledger = await API.call('outlet.ledger', { id: outlet['OUTLET_ID'] });
+  openModal(`Ledger — ${outlet['Outlet Name']}`, `
+    <div class="kpi-grid" style="grid-template-columns:1fr 1fr">
+      <div class="kpi-card"><div class="kpi-label">Credit Limit</div><div class="kpi-value">${fmtMoney(outlet['Credit Limit'])}</div></div>
+      <div class="kpi-card ${outlet['Outstanding'] > 0 ? 'warn' : 'good'}"><div class="kpi-label">Current Outstanding</div><div class="kpi-value">${fmtMoney(outlet['Outstanding'])}</div></div>
+    </div>
+    <table class="data-table">
+      <thead><tr><th>Date</th><th>Type</th><th>Reference</th><th style="text-align:right">Debit</th><th style="text-align:right">Credit</th><th style="text-align:right">Balance</th></tr></thead>
+      <tbody>${ledger.length ? ledger.map(r => `
+        <tr><td>${fmtDate(r['Document Date'])}</td><td>${esc(r['Document Type'])}</td><td>${esc(r['Reference'])}</td>
+        <td class="num">${r['Debit'] ? fmtMoney(r['Debit']) : ''}</td><td class="num">${r['Credit'] ? fmtMoney(r['Credit']) : ''}</td>
+        <td class="num">${fmtMoney(r['Balance'])}</td></tr>`).join('') : `<tr><td colspan="6"><div class="empty-state">No transactions yet</div></td></tr>`}
+      </tbody>
+    </table>
+    <div class="panel-row" style="margin-top:14px;margin-bottom:0">
+      <button class="btn btn-primary" id="btnCollectPayment">Record Payment Against Balance</button>
+    </div>
+  `, (body) => {
+    body.querySelector('#btnCollectPayment').addEventListener('click', () => openStandalonePaymentForm(outlet));
+  });
+}
+
+function openStandalonePaymentForm(outlet) {
+  openModal(`Collect Payment — ${outlet['Outlet Name']}`, `
+    <form id="payForm">
+      <div class="form-grid cols-2">
+        <div class="field"><label class="field-label">Amount (₹) *</label><input type="number" step="0.01" name="amount" required max="${outlet['Outstanding']}"></div>
+        <div class="field"><label class="field-label">Mode *</label>
+          <select name="mode" required><option value="CASH">Cash</option><option value="ONLINE">Online / UPI</option><option value="CHEQUE">Cheque</option></select>
+        </div>
+        <div class="field"><label class="field-label">Reference No.</label><input name="referenceNo"></div>
+        <div class="field"><label class="field-label">Date</label><input type="date" name="date" value="${todayIso()}"></div>
+      </div>
+      <div class="field-hint">Outstanding balance: ${fmtMoney(outlet['Outstanding'])}</div>
+      <div class="panel-row" style="margin-top:18px;margin-bottom:0">
+        <button type="button" class="btn" id="btnCancel">Cancel</button>
+        <button type="submit" class="btn btn-primary">Record Payment</button>
+      </div>
+    </form>
+  `, (body) => {
+    body.querySelector('#btnCancel').addEventListener('click', closeModal);
+    body.querySelector('#payForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const data = Object.fromEntries(new FormData(e.target).entries());
+      data.outletId = outlet['OUTLET_ID'];
+      try {
+        const res = await API.call('payment.recordStandalone', data);
+        toast(`Payment recorded. New balance: ${fmtMoney(res.newBalance)}`, 'success');
+        closeModal(); Router.navigate('outlets');
+      } catch (err) { showError(err); }
+    });
+  });
+}
+</script>
+
+<script>
+/* =========================================================================
+   VEHICLE MASTER VIEW
+   ========================================================================= */
+Views.vehicles = async (el) => {
+  const rows = await API.call('vehicle.list', {});
+  el.innerHTML = `
+    <div class="panel">
+      <div class="panel-row">
+        <div><h1 class="page-title">Vehicle Master</h1><p class="page-sub" style="margin:0">${rows.length} vehicles</p></div>
+        <button class="btn btn-primary" id="btnNewVehicle">+ New Vehicle</button>
+      </div>
+      <div id="vehicleTable"></div>
+    </div>`;
+  const table = DataTable({
+    rows, pageSize: 20, searchFields: ['Vehicle No', 'Driver', 'Salesman', 'Route'],
+    columns: [
+      { key: 'Vehicle No', label: 'Vehicle No' }, { key: 'Driver', label: 'Driver' },
+      { key: 'Salesman', label: 'Salesman' }, { key: 'Route', label: 'Route' },
+      { key: 'Capacity Value', label: 'Capacity', align: 'right' },
+      { key: 'Status', label: 'Status', render: r => statusPill(r['Status']) }
+    ],
+    rowActions: r => `<button class="btn btn-sm" data-load="${esc(r['Vehicle No'])}">Current Load</button> <button class="btn btn-sm" data-edit="${esc(r['VEHICLE_ID'])}">Edit</button>`
+  });
+  table.render(document.getElementById('vehicleTable'));
+  document.getElementById('vehicleTable').addEventListener('click', async e => {
+    const editId = e.target.dataset.edit; if (editId) openVehicleForm(rows.find(r => r['VEHICLE_ID'] === editId));
+    const vNo = e.target.dataset.load;
+    if (vNo) {
+      const load = await API.call('vehicle.currentLoad', { vehicleNo: vNo });
+      openModal(`Current Load — ${vNo}`, `
+        <table class="data-table"><thead><tr><th>SKU</th><th style="text-align:right">Pieces on Board</th></tr></thead>
+        <tbody>${load.length ? load.map(l => `<tr><td>${esc(l['SKU_ID'])}</td><td class="num">${fmtNum(l['Balance Pieces'])}</td></tr>`).join('') : '<tr><td colspan="2"><div class="empty-state">Vehicle is empty</div></td></tr>'}</tbody></table>
+      `);
+    }
+  });
+  document.getElementById('btnNewVehicle').addEventListener('click', () => openVehicleForm(null));
+};
+
+function openVehicleForm(vehicle) {
+  const v = vehicle || {};
+  openModal(vehicle ? 'Edit Vehicle' : 'New Vehicle', `
+    <form id="vehicleForm">
+      <div class="form-grid cols-2">
+        <div class="field"><label class="field-label">Vehicle No *</label><input name="Vehicle No" required value="${esc(v['Vehicle No'])}"></div>
+        <div class="field"><label class="field-label">Driver</label><input name="Driver" value="${esc(v['Driver'])}"></div>
+        <div class="field"><label class="field-label">Salesman</label><input name="Salesman" value="${esc(v['Salesman'])}"></div>
+        <div class="field"><label class="field-label">Route</label><input name="Route" value="${esc(v['Route'])}"></div>
+        <div class="field"><label class="field-label">Capacity (cases)</label><input type="number" name="Capacity Value" value="${esc(v['Capacity Value'])}"></div>
+        <div class="field"><label class="field-label">Status</label>
+          <select name="Status"><option ${v['Status'] !== 'INACTIVE' ? 'selected' : ''}>ACTIVE</option><option ${v['Status'] === 'INACTIVE' ? 'selected' : ''}>INACTIVE</option></select>
+        </div>
+      </div>
+      <div class="panel-row" style="margin-top:18px;margin-bottom:0">
+        <div>${vehicle ? `<button type="button" class="btn btn-danger btn-sm" id="btnDeleteVehicle">Delete</button>` : ''}</div>
+        <div style="display:flex;gap:8px">
+          <button type="button" class="btn" id="btnCancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">${vehicle ? 'Save Changes' : 'Create Vehicle'}</button>
+        </div>
+      </div>
+    </form>
+  `, (body) => {
+    body.querySelector('#btnCancel').addEventListener('click', closeModal);
+    if (vehicle) body.querySelector('#btnDeleteVehicle').addEventListener('click', async () => {
+      if (!confirm('Delete this vehicle?')) return;
+      try { await API.call('vehicle.delete', { id: v['VEHICLE_ID'] }); toast('Vehicle deleted', 'success'); closeModal(); Router.navigate('vehicles'); }
+      catch (e) { showError(e); }
+    });
+    body.querySelector('#vehicleForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const data = Object.fromEntries(new FormData(e.target).entries());
+      if (vehicle) data['VEHICLE_ID'] = v['VEHICLE_ID'];
+      try { await API.call('vehicle.save', data); toast('Vehicle saved', 'success'); closeModal(); Router.navigate('vehicles'); }
+      catch (err) { showError(err); }
+    });
+  });
+}
+</script>
+<script>
+/* =========================================================================
+   SALES / BILLING VIEW
+   Pricing always resolves through the Standard Rate Card (Outlet x SKU,
+   derived from the May-June Day Book) with the Product Master's flat rate
+   as fallback. Free Cases/Pieces only appear on a line once an active
+   scheme is confirmed for that SKU. The receipt shows Net Rate + GST
+   breakdown -- never the tax-inclusive card rate as a line item.
+   ========================================================================= */
+let saleLines = [];
+
+Views.sales = async (el) => {
+  const rows = await API.call('sales.list', {});
+  el.innerHTML = `
+    <div class="panel">
+      <div class="panel-row">
+        <div><h1 class="page-title">Sales / Billing</h1><p class="page-sub" style="margin:0">${rows.length} invoices (from 1 July 2026 onward)</p></div>
+        <button class="btn btn-primary" id="btnNewSale">+ New Sale</button>
+      </div>
+      <div id="salesTable"></div>
+    </div>`;
+  const table = DataTable({
+    rows, pageSize: 25, searchFields: ['SALES_ID', 'Beat', 'Route', 'Salesman'],
+    columns: [
+      { key: 'SALES_ID', label: 'Invoice #' },
+      { key: 'Sales Date', label: 'Date', render: r => fmtDate(r['Sales Date']) },
+      { key: 'Beat', label: 'Beat' },
+      { key: 'Vehicle No', label: 'Vehicle', render: r => r['Vehicle No'] || 'Counter' },
+      { key: 'Invoice Total', label: 'Total', align: 'right', render: r => fmtMoney(r['Invoice Total']) },
+      { key: 'Received Amount', label: 'Received', align: 'right', render: r => fmtMoney(r['Received Amount']) },
+      { key: 'Outstanding Amount', label: 'Outstanding', align: 'right', render: r => fmtMoney(r['Outstanding Amount']) },
+      { key: 'Status', label: 'Status', render: r => statusPill(toNumber(r['Outstanding Amount']) <= 0 ? 'PAID' : (toNumber(r['Received Amount']) > 0 ? 'PARTIAL' : 'UNPAID')) }
+    ],
+    rowActions: r => `<button class="btn btn-sm" data-view-invoice="${esc(r['SALES_ID'])}">Receipt</button>`
+  });
+  table.render(document.getElementById('salesTable'));
+  document.getElementById('salesTable').addEventListener('click', async e => {
+    const id = e.target.dataset.viewInvoice; if (id) await openReceipt(id);
+  });
+  document.getElementById('btnNewSale').addEventListener('click', () => openSaleForm());
+};
+
+async function openSaleForm() {
+  await State.refreshLookups();
+  saleLines = [];
+
+  openModal('New Sale', `
+    <div class="form-grid cols-4">
+      <div class="field" style="grid-column:1/3"><label class="field-label">Outlet * <span style="font-weight:400;text-transform:none;color:var(--text-faint)">(type name, beat, or area)</span></label>
+        <div id="saleOutletPicker"></div>
+      </div>
+      <div class="field"><label class="field-label">Vehicle</label>
+        <select id="saleVehicle"><option value="">Counter Sale</option>${State.vehicles.map(v => `<option value="${esc(v['Vehicle No'])}">${esc(v['Vehicle No'])} — ${esc(v['Salesman'] || '')}</option>`).join('')}</select>
+      </div>
+      <div class="field"><label class="field-label">Sale Date *</label><input type="date" id="saleDate" value="${todayIso()}" required></div>
+    </div>
+    <div class="form-grid cols-4">
+      <div class="field"><label class="field-label">Discount (₹)</label><input type="number" step="0.01" id="saleDiscount" value="0"></div>
+    </div>
+
+    <h2 class="section-title">Items</h2>
+    <p class="field-hint" style="margin-top:-6px">Search by brand, category, pack size, or price — e.g. "SM CH 10" finds Smoodh Chocolate 10rs variants.</p>
+    <div class="form-grid cols-4" style="align-items:end">
+      <div class="field" style="grid-column:1/3"><label class="field-label">Product</label>
+        <div id="lineSkuPicker"></div>
+      </div>
+      <div class="field"><label class="field-label">Cases</label><input type="number" id="lineCases" value="0" min="0"></div>
+      <div class="field"><label class="field-label">Pieces</label><input type="number" id="linePieces" value="0" min="0"></div>
+    </div>
+    <div class="form-grid cols-4" id="freeGoodsRow" style="display:none;align-items:end">
+      <div class="field"><label class="field-label">Free Cases <span id="schemeHint" style="color:var(--accent-2);font-weight:400;text-transform:none"></span></label><input type="number" id="lineFreeCases" value="0" min="0"></div>
+      <div class="field"><label class="field-label">Free Pieces</label><input type="number" id="lineFreePieces" value="0" min="0"></div>
+      <div class="field"><label class="field-label">Rate (Incl. Tax)</label><input type="text" id="lineRateDisplay" disabled></div>
+      <div class="field"><button type="button" class="btn btn-primary" id="btnAddLine" style="width:100%">+ Add Line</button></div>
+    </div>
+    <div class="form-grid cols-4" id="noSchemeRow" style="align-items:end">
+      <div class="field"><label class="field-label">Rate (Incl. Tax)</label><input type="text" id="lineRateDisplay2" disabled></div>
+      <div></div><div></div>
+      <div class="field"><button type="button" class="btn btn-primary" id="btnAddLine2" style="width:100%">+ Add Line</button></div>
+    </div>
+
+    <div class="line-items" id="lineItemsContainer"></div>
+    <div class="totals-strip" id="saleTotals"></div>
+
+    <div class="panel-row" style="margin-top:10px;margin-bottom:0">
+      <button type="button" class="btn" id="btnCancel">Cancel</button>
+      <div style="display:flex;gap:8px">
+        <button type="button" class="btn" id="btnCreditOnly">Bill on Full Credit</button>
+        <button type="button" class="btn btn-primary" id="btnProceedPayment">Proceed to Payment →</button>
+      </div>
+    </div>
+  `, (body) => {
+    let currentScheme = null;
+    let currentRateInfo = null;
+    let currentProduct = null;
+
+    const outletPicker = Typeahead(body.querySelector('#saleOutletPicker'), {
+      searchAction: 'search.outlets', placeholder: 'e.g. Ashwini Chinchwad',
+      renderResult: o => `<div class="ta-title">${esc(o['Outlet Name'])}</div><div class="ta-sub">${esc(o['Beat'] || '')} · ${esc(o['Outlet Code'])}</div>`,
+      renderSelected: o => `${o['Outlet Name']} (${o['Beat'] || 'no beat'})`,
+      onSelect: () => { if (skuPicker.getSelected()) onProductOrOutletChange(); }
+    });
+
+    const skuPicker = Typeahead(body.querySelector('#lineSkuPicker'), {
+      searchAction: 'search.products', placeholder: 'e.g. SM CH 10',
+      renderResult: p => `<div class="ta-title">${esc(p['Product Name'])}</div><div class="ta-sub">${esc(p['Brand'])} · ${esc(p['Category'] || '')} · ${esc(p['SKU_CODE'])} · MRP ₹${p['MRP']}</div>`,
+      renderSelected: p => p['Product Name'],
+      onSelect: () => onProductOrOutletChange()
+    });
+
+    async function onProductOrOutletChange() {
+      const product = skuPicker.getSelected();
+      const outlet = outletPicker.getSelected();
+      body.querySelector('#freeGoodsRow').style.display = 'none';
+      body.querySelector('#noSchemeRow').style.display = 'none';
+      if (!product) return;
+      currentProduct = product;
+
+      const [scheme, rateInfo] = await Promise.all([
+        API.call('scheme.activeForSku', { skuId: product['SKU_ID'] }),
+        outlet ? API.call('standardRate.get', { outletId: outlet['OUTLET_ID'], skuId: product['SKU_ID'] }) : Promise.resolve(null)
+      ]);
+      currentScheme = scheme; currentRateInfo = rateInfo;
+      const rateText = rateInfo ? `${fmtMoney(rateInfo.rate)} (${rateInfo.source.replace(/_/g, ' ')})` : 'Select outlet first';
+
+      if (scheme) {
+        body.querySelector('#freeGoodsRow').style.display = 'grid';
+        body.querySelector('#schemeHint').textContent = `Scheme: buy ${scheme['Buy Trigger (Cases)']} get ${scheme['Free Qty (Cases)']} free`;
+        body.querySelector('#lineRateDisplay').value = rateText;
+      } else {
+        body.querySelector('#noSchemeRow').style.display = 'grid';
+        body.querySelector('#lineRateDisplay2').value = rateText;
+      }
+    }
+
+    function addLine() {
+      const product = currentProduct;
+      if (!product) { toast('Select a product first', 'error'); return; }
+      if (!currentRateInfo) { toast('Select an outlet first so the rate card can be looked up', 'error'); return; }
+      const cases = toNumber(body.querySelector('#lineCases').value);
+      const pieces = toNumber(body.querySelector('#linePieces').value);
+      const freeCases = currentScheme ? toNumber(body.querySelector('#lineFreeCases').value) : 0;
+      const freePieces = currentScheme ? toNumber(body.querySelector('#lineFreePieces').value) : 0;
+      if (cases <= 0 && pieces <= 0) { toast('Enter a quantity greater than zero', 'error'); return; }
+
+      saleLines.push({
+        SKU_ID: product['SKU_ID'], name: product['Product Name'], Cases: cases, Pieces: pieces,
+        'Free Cases': freeCases, 'Free Pieces': freePieces,
+        'Standard Sale Rate (Including Tax)': currentRateInfo.rate, rateSource: currentRateInfo.source,
+        gst: toNumber(product['GST%']), unitsPerCase: toNumber(product['Units/Case']) || 1
+      });
+      skuPicker.clear(); currentProduct = null; currentScheme = null; currentRateInfo = null;
+      body.querySelector('#lineCases').value = 0; body.querySelector('#linePieces').value = 0;
+      body.querySelector('#lineFreeCases').value = 0; body.querySelector('#lineFreePieces').value = 0;
+      body.querySelector('#freeGoodsRow').style.display = 'none'; body.querySelector('#noSchemeRow').style.display = 'none';
+      renderLines(body);
+    }
+    body.querySelector('#btnAddLine').addEventListener('click', addLine);
+    body.querySelector('#btnAddLine2').addEventListener('click', addLine);
+    body.querySelector('#btnCancel').addEventListener('click', closeModal);
+    body.querySelector('#btnProceedPayment').addEventListener('click', () => proceedToPayment(body, outletPicker, false));
+    body.querySelector('#btnCreditOnly').addEventListener('click', () => proceedToPayment(body, outletPicker, true));
+    renderLines(body);
+  });
+}
+
+function computeLineDisplay(line) {
+  // Client-side PREVIEW only (net rate / GST split) so the operator sees what
+  // the receipt will show before submitting -- the server recomputes and is
+  // always the source of truth for what actually gets posted.
+  const perPiece = line['Standard Sale Rate (Including Tax)'] / line.unitsPerCase;
+  const paidPieces = line.Cases * line.unitsPerCase + line.Pieces;
+  const inclusive = round2ish(perPiece * paidPieces);
+  const net = line.gst > 0 ? round2ish(inclusive / (1 + line.gst / 100)) : inclusive;
+  const tax = round2ish(inclusive - net);
+  return { net, tax, total: inclusive, paidPieces };
+}
+function round2ish(n) { return Math.round(n * 100) / 100; }
+
+function renderLines(body) {
+  const container = body.querySelector('#lineItemsContainer');
+  if (!saleLines.length) {
+    container.innerHTML = `<div class="empty-state" style="padding:24px">No items added yet</div>`;
+  } else {
+    container.innerHTML = `
+      <div class="line-item-row header"><div>Product</div><div>Qty</div><div>Free</div><div>Net Rate</div><div>GST</div><div>Total</div><div></div><div></div></div>
+      ${saleLines.map((l, i) => {
+        const d = computeLineDisplay(l);
+        return `<div class="line-item-row">
+          <div>${esc(l.name)}</div>
+          <div>${l.Cases}cs ${l.Pieces}pc</div>
+          <div>${l['Free Cases'] || l['Free Pieces'] ? `${l['Free Cases']}cs ${l['Free Pieces']}pc` : '—'}</div>
+          <div class="num">${fmtMoney(d.net)}</div>
+          <div class="num">${fmtMoney(d.tax)} (${l.gst}%)</div>
+          <div class="num">${fmtMoney(d.total)}</div>
+          <div></div>
+          <div><button class="icon-btn" data-remove="${i}">✕</button></div>
+        </div>`;
+      }).join('')}`;
+  }
+  container.querySelectorAll('[data-remove]').forEach(btn => btn.addEventListener('click', () => {
+    saleLines.splice(Number(btn.dataset.remove), 1); renderLines(body);
+  }));
+
+  const gross = saleLines.reduce((s, l) => s + computeLineDisplay(l).net, 0);
+  const tax = saleLines.reduce((s, l) => s + computeLineDisplay(l).tax, 0);
+  const discount = toNumber(body.querySelector('#saleDiscount').value);
+  const total = round2ish(gross + tax - discount);
+  body.querySelector('#saleTotals').innerHTML = `<span>Taxable: ${fmtMoney(gross)}</span><span>GST: ${fmtMoney(tax)}</span><span>Discount: ${fmtMoney(discount)}</span><span><b>Total: ${fmtMoney(total)}</b></span>`;
+  body.querySelector('#saleDiscount').oninput = () => renderLines(body);
+}
+
+function proceedToPayment(body, creditOnly) {
+  if (!saleLines.length) { toast('Add at least one item', 'error'); return; }
+  const outletId = body.querySelector('#saleOutlet').value;
+  if (!outletId) { toast('Select an outlet', 'error'); return; }
+  const outlet = State.outlets.find(o => o['OUTLET_ID'] === outletId);
+  const vehicleNo = body.querySelector('#saleVehicle').value;
+  const saleDate = body.querySelector('#saleDate').value;
+  const discount = toNumber(body.querySelector('#saleDiscount').value);
+  const total = round2ish(saleLines.reduce((s, l) => { const d = computeLineDisplay(l); return s + d.net + d.tax; }, 0) - discount);
+
+  const payload = {
+    'Outlet ID': outletId, 'Vehicle No': vehicleNo, 'Sales Date': saleDate, 'Discount Amount': discount,
+    items: saleLines.map(l => ({ SKU_ID: l.SKU_ID, Cases: l.Cases, Pieces: l.Pieces, 'Free Cases': l['Free Cases'], 'Free Pieces': l['Free Pieces'] }))
+  };
+
+  if (creditOnly) {
+    payload.payments = [];
+    submitSale(payload);
+    return;
+  }
+
+  openModal('Payment', `
+    <p class="page-sub">Invoice total: <b style="color:var(--text)">${fmtMoney(total)}</b> for ${esc(outlet['Outlet Name'])}</p>
+    <div class="form-grid cols-2">
+      <div class="field"><label class="field-label">Cash (₹)</label><input type="number" step="0.01" id="payCash" value="0"></div>
+      <div class="field"><label class="field-label">Online (₹)</label><input type="number" step="0.01" id="payOnline" value="0"></div>
+      <div class="field"><label class="field-label">Cheque (₹)</label><input type="number" step="0.01" id="payCheque" value="0"></div>
+      <div class="field"><label class="field-label">Cheque No / Bank</label><input id="payChequeRef" placeholder="No. / Bank"></div>
+    </div>
+    <div id="paySummary" class="field-hint" style="margin-top:8px"></div>
+    <div class="panel-row" style="margin-top:16px;margin-bottom:0">
+      <button type="button" class="btn" id="modalCloseBtnAlias" onclick="closeModal()">Cancel</button>
+      <button type="button" class="btn btn-primary" id="btnSubmitSale">Complete Sale</button>
+    </div>
+  `, (pbody) => {
+    function updateSummary() {
+      const cash = toNumber(pbody.querySelector('#payCash').value), online = toNumber(pbody.querySelector('#payOnline').value), cheque = toNumber(pbody.querySelector('#payCheque').value);
+      const received = cash + online + cheque;
+      pbody.querySelector('#paySummary').textContent = `Received: ${fmtMoney(received)} · Balance to credit: ${fmtMoney(Math.max(0, total - received))}`;
+    }
+    ['#payCash', '#payOnline', '#payCheque'].forEach(sel => pbody.querySelector(sel).addEventListener('input', updateSummary));
+    updateSummary();
+    pbody.querySelector('#btnSubmitSale').addEventListener('click', () => {
+      const cash = toNumber(pbody.querySelector('#payCash').value), online = toNumber(pbody.querySelector('#payOnline').value), cheque = toNumber(pbody.querySelector('#payCheque').value);
+      const chequeRef = pbody.querySelector('#payChequeRef').value;
+      payload.payments = [];
+      if (cash > 0) payload.payments.push({ mode: 'CASH', amount: cash });
+      if (online > 0) payload.payments.push({ mode: 'ONLINE', amount: online });
+      if (cheque > 0) payload.payments.push({ mode: 'CHEQUE', amount: cheque, referenceNo: chequeRef, bankName: chequeRef, chequeDate: saleDate });
+      submitSale(payload);
+    });
+  });
+}
+
+async function submitSale(payload) {
+  try {
+    const sale = await API.call('sales.create', payload);
+    toast(`Invoice ${sale['SALES_ID']} created — ${fmtMoney(sale['Invoice Total'])}`, 'success');
+    closeModal(); Router.navigate('sales');
+  } catch (err) { showError(err); }
+}
+
+async function openReceipt(salesId) {
+  const sale = await API.call('sales.get', { salesId });
+  const outlet = State.outlets.find(o => o['OUTLET_ID'] === sale['Outlet ID']) || {};
+  openModal(`Receipt — ${salesId}`, `
+    <div style="font-size:13px;color:var(--text-dim);margin-bottom:12px">
+      <b style="color:var(--text)">${esc(outlet['Outlet Name'] || sale['Outlet ID'])}</b> · ${fmtDate(sale['Sales Date'])} · ${esc(sale['Vehicle No'] || 'Counter Sale')}
+    </div>
+    <table class="data-table">
+      <thead><tr><th>Product</th><th style="text-align:right">Qty</th><th style="text-align:right">Net Rate</th><th style="text-align:right">GST</th><th style="text-align:right">Line Total</th></tr></thead>
+      <tbody>
+        ${sale.items.map(it => `<tr>
+          <td>${esc(it['Product Name'])}${(it['Free Cases'] || it['Free Pieces']) ? ` <span style="color:var(--accent-2);font-size:11px">+${it['Free Cases']}cs/${it['Free Pieces']}pc FREE</span>` : ''}</td>
+          <td class="num">${it['Cases']}cs ${it['Pieces']}pc</td>
+          <td class="num">${fmtMoney(it['Net Rate (Excluding Tax)'])}</td>
+          <td class="num">${fmtMoney(it['Line Tax'])} (${it['GST%']}%)</td>
+          <td class="num">${fmtMoney(it['Line Total'])}</td>
+        </tr>`).join('')}
+        ${sale.items.filter(it => it['Free Cases'] > 0 || it['Free Pieces'] > 0).map(it => `<tr>
+          <td>${esc(it['Product Name'])} <span class="pill pill-green">FREE</span></td>
+          <td class="num">${it['Free Cases']}cs ${it['Free Pieces']}pc</td>
+          <td class="num">${fmtMoney(0)}</td><td class="num">${fmtMoney(0)}</td><td class="num">${fmtMoney(0)}</td>
+        </tr>`).join('')}
+      </tbody>
+      <tfoot>
+        <tr><td colspan="4">Taxable Amount</td><td class="num">${fmtMoney(sale['Taxable Amount'])}</td></tr>
+        <tr><td colspan="4">CGST</td><td class="num">${fmtMoney(sale['CGST'])}</td></tr>
+        <tr><td colspan="4">SGST</td><td class="num">${fmtMoney(sale['SGST'])}</td></tr>
+        ${sale['IGST'] > 0 ? `<tr><td colspan="4">IGST</td><td class="num">${fmtMoney(sale['IGST'])}</td></tr>` : ''}
+        <tr><td colspan="4">Discount</td><td class="num">-${fmtMoney(sale['Discount Amount'])}</td></tr>
+        <tr><td colspan="4"><b>Invoice Total</b></td><td class="num"><b>${fmtMoney(sale['Invoice Total'])}</b></td></tr>
+        <tr><td colspan="4">Received</td><td class="num">${fmtMoney(sale['Received Amount'])}</td></tr>
+        <tr><td colspan="4">Outstanding</td><td class="num">${fmtMoney(sale['Outstanding Amount'])}</td></tr>
+      </tfoot>
+    </table>
+    <div class="field-hint" style="margin-top:10px">Priced from: ${esc(sale['Pricing Source'])}</div>
+  `);
+}
+</script>
+<script>
+/* =========================================================================
+   PURCHASE VIEW
+   ========================================================================= */
+let purchaseLines = [];
+
+Views.purchase = async (el) => {
+  const rows = await API.call('purchase.list', {});
+  el.innerHTML = `
+    <div class="panel">
+      <div class="panel-row">
+        <div><h1 class="page-title">Purchase</h1><p class="page-sub" style="margin:0">${rows.length} purchase invoices</p></div>
+        <button class="btn btn-primary" id="btnNewPurchase">+ New Purchase</button>
+      </div>
+      <div id="purchaseTable"></div>
+    </div>`;
+  const table = DataTable({
+    rows, pageSize: 25, searchFields: ['PURCHASE_ID', 'Supplier Invoice No'],
+    columns: [
+      { key: 'PURCHASE_ID', label: 'Purchase #' },
+      { key: 'Supplier Invoice No', label: 'Supplier Inv #' },
+      { key: 'Invoice Date', label: 'Date', render: r => fmtDate(r['Invoice Date']) },
+      { key: 'Net Amount', label: 'Net Amount', align: 'right', render: r => fmtMoney(r['Net Amount']) },
+      { key: 'Paid Amount', label: 'Paid', align: 'right', render: r => fmtMoney(r['Paid Amount']) },
+      { key: 'Balance Amount', label: 'Balance', align: 'right', render: r => fmtMoney(r['Balance Amount']) },
+      { key: 'Payment Status', label: 'Status', render: r => statusPill(r['Payment Status']) }
+    ]
+  });
+  table.render(document.getElementById('purchaseTable'));
+  document.getElementById('btnNewPurchase').addEventListener('click', () => openPurchaseForm());
+};
+
+async function openPurchaseForm() {
+  await State.refreshLookups();
+  purchaseLines = [];
+  openModal('New Purchase', `
+    <div class="form-grid cols-4">
+      <div class="field"><label class="field-label">Supplier *</label>
+        <select id="pSupplier" required><option value="">Select…</option>${State.suppliers.map(s => `<option value="${esc(s['SUPPLIER_ID'])}">${esc(s['Supplier Name'])}</option>`).join('')}</select></div>
+      <div class="field"><label class="field-label">Supplier Invoice No *</label><input id="pInvoiceNo" required></div>
+      <div class="field"><label class="field-label">Invoice Date *</label><input type="date" id="pInvoiceDate" value="${todayIso()}" required></div>
+      <div class="field"><label class="field-label">Paid Now (₹)</label><input type="number" step="0.01" id="pPaidAmount" value="0"></div>
+    </div>
+    <h2 class="section-title">Items</h2>
+    <div class="form-grid cols-4" style="align-items:end">
+      <div class="field" style="grid-column:1/2"><label class="field-label">Product</label>
+        <select id="pLineSku"><option value="">Select…</option>${State.products.map(p => `<option value="${esc(p['SKU_ID'])}">${esc(p['Product Name'])}</option>`).join('')}</select></div>
+      <div class="field"><label class="field-label">Cases</label><input type="number" id="pLineCases" value="0"></div>
+      <div class="field"><label class="field-label">Free Cases</label><input type="number" id="pLineFreeCases" value="0"></div>
+      <div class="field"><button type="button" class="btn btn-primary" id="pBtnAddLine" style="width:100%">+ Add Line</button></div>
+    </div>
+    <div class="line-items" id="pLineItemsContainer"></div>
+    <div class="totals-strip" id="pTotals"></div>
+    <div class="panel-row" style="margin-top:10px;margin-bottom:0">
+      <button type="button" class="btn" id="btnCancel">Cancel</button>
+      <button type="button" class="btn btn-primary" id="btnSubmitPurchase">Record Purchase</button>
+    </div>
+  `, (body) => {
+    function renderPLines() {
+      const container = body.querySelector('#pLineItemsContainer');
+      container.innerHTML = purchaseLines.length ? `
+        <div class="line-item-row header"><div>Product</div><div>Cases</div><div>Free</div><div>Rate</div><div>GST</div><div>Line Total</div><div></div><div></div></div>
+        ${purchaseLines.map((l, i) => `<div class="line-item-row">
+          <div>${esc(l.name)}</div><div>${l.cases}</div><div>${l.freeCases}</div>
+          <div class="num">${fmtMoney(l.rate)}</div><div class="num">${l.gst}%</div>
+          <div class="num">${fmtMoney(l.cases * l.unitsPerCase * (l.rate / l.unitsPerCase))}</div><div></div>
+          <div><button class="icon-btn" data-rm="${i}">✕</button></div></div>`).join('')}
+      ` : `<div class="empty-state" style="padding:24px">No items added yet</div>`;
+      container.querySelectorAll('[data-rm]').forEach(b => b.addEventListener('click', () => { purchaseLines.splice(Number(b.dataset.rm), 1); renderPLines(); }));
+      const total = purchaseLines.reduce((s, l) => s + l.cases * l.rate, 0);
+      body.querySelector('#pTotals').innerHTML = `<span><b>Est. Total (Incl. Tax): ${fmtMoney(total)}</b></span>`;
+    }
+    body.querySelector('#pBtnAddLine').addEventListener('click', () => {
+      const skuId = body.querySelector('#pLineSku').value;
+      if (!skuId) { toast('Select a product', 'error'); return; }
+      const product = State.products.find(p => p['SKU_ID'] === skuId);
+      const cases = toNumber(body.querySelector('#pLineCases').value);
+      const freeCases = toNumber(body.querySelector('#pLineFreeCases').value);
+      if (cases <= 0) { toast('Enter cases > 0', 'error'); return; }
+      purchaseLines.push({ SKU_ID: skuId, name: product['Product Name'], cases, freeCases, rate: toNumber(product['Landing Rate (Including Tax)']), gst: toNumber(product['GST%']), unitsPerCase: toNumber(product['Units/Case']) || 1 });
+      body.querySelector('#pLineSku').value = ''; body.querySelector('#pLineCases').value = 0; body.querySelector('#pLineFreeCases').value = 0;
+      renderPLines();
+    });
+    body.querySelector('#btnCancel').addEventListener('click', closeModal);
+    body.querySelector('#btnSubmitPurchase').addEventListener('click', async () => {
+      if (!purchaseLines.length) { toast('Add at least one item', 'error'); return; }
+      const supplierId = body.querySelector('#pSupplier').value;
+      if (!supplierId) { toast('Select a supplier', 'error'); return; }
+      const payload = {
+        'Supplier ID': supplierId, 'Supplier Invoice No': body.querySelector('#pInvoiceNo').value,
+        'Invoice Date': body.querySelector('#pInvoiceDate').value, 'Paid Amount': toNumber(body.querySelector('#pPaidAmount').value),
+        items: purchaseLines.map(l => ({ SKU_ID: l.SKU_ID, Cases: l.cases, Pieces: 0, 'Free Cases': l.freeCases, 'Free Pieces': 0 }))
+      };
+      try {
+        const purchase = await API.call('purchase.create', payload);
+        toast(`Purchase ${purchase['PURCHASE_ID']} recorded — ${fmtMoney(purchase['Net Amount'])}`, 'success');
+        closeModal(); Router.navigate('purchase');
+      } catch (err) { showError(err); }
+    });
+    renderPLines();
+  });
+}
+</script>
+
+<script>
+/* =========================================================================
+   LOGISTICS VIEW (vehicle load-out / load-in)
+   ========================================================================= */
+Views.logistics = async (el) => {
+  await State.refreshLookups();
+  el.innerHTML = `
+    <div class="grid-2">
+      <div class="panel">
+        <h1 class="page-title">Load Out to Vehicle</h1>
+        <p class="page-sub">Move stock from warehouse onto a vehicle before the delivery route starts.</p>
+        <div class="field"><label class="field-label">Vehicle</label>
+          <select id="loVehicle">${State.vehicles.map(v => `<option value="${esc(v['Vehicle No'])}">${esc(v['Vehicle No'])}</option>`).join('')}</select></div>
+        <div class="form-grid cols-2" style="margin-top:10px">
+          <div class="field"><label class="field-label">Product</label><select id="loSku">${State.products.map(p => `<option value="${esc(p['SKU_ID'])}">${esc(p['Product Name'])}</option>`).join('')}</select></div>
+          <div class="field"><label class="field-label">Cases</label><input type="number" id="loCases" value="0"></div>
+        </div>
+        <div id="loLines" style="margin:12px 0"></div>
+        <button class="btn" id="loAddLine">+ Add to Load-out List</button>
+        <div class="panel-row" style="margin-top:14px;margin-bottom:0"><div></div><button class="btn btn-primary" id="loSubmit">Confirm Load-Out</button></div>
+      </div>
+      <div class="panel">
+        <h1 class="page-title">Load In from Vehicle</h1>
+        <p class="page-sub">Return unsold stock to the warehouse at end of day.</p>
+        <div class="field"><label class="field-label">Vehicle</label>
+          <select id="liVehicle">${State.vehicles.map(v => `<option value="${esc(v['Vehicle No'])}">${esc(v['Vehicle No'])}</option>`).join('')}</select></div>
+        <div class="form-grid cols-2" style="margin-top:10px">
+          <div class="field"><label class="field-label">Product</label><select id="liSku">${State.products.map(p => `<option value="${esc(p['SKU_ID'])}">${esc(p['Product Name'])}</option>`).join('')}</select></div>
+          <div class="field"><label class="field-label">Cases</label><input type="number" id="liCases" value="0"></div>
+        </div>
+        <div id="liLines" style="margin:12px 0"></div>
+        <button class="btn" id="liAddLine">+ Add to Load-in List</button>
+        <div class="panel-row" style="margin-top:14px;margin-bottom:0"><div></div><button class="btn btn-primary" id="liSubmit">Confirm Load-In</button></div>
+      </div>
+    </div>`;
+
+  let loList = [], liList = [];
+  function renderList(id, list) {
+    document.getElementById(id).innerHTML = list.length
+      ? list.map((l, i) => `<div class="line-item-row" style="grid-template-columns:2fr 1fr auto"><div>${esc(l.name)}</div><div>${l.cases} cs</div><div><button class="icon-btn" data-i="${i}" data-list="${id}">✕</button></div></div>`).join('')
+      : `<div class="empty-state" style="padding:14px">No lines yet</div>`;
+  }
+  document.getElementById('loAddLine').addEventListener('click', () => {
+    const skuId = document.getElementById('loSku').value, cases = toNumber(document.getElementById('loCases').value);
+    const p = State.products.find(x => x['SKU_ID'] === skuId);
+    if (cases <= 0) { toast('Enter cases > 0', 'error'); return; }
+    loList.push({ SKU_ID: skuId, name: p['Product Name'], cases }); renderList('loLines', loList);
+  });
+  document.getElementById('liAddLine').addEventListener('click', () => {
+    const skuId = document.getElementById('liSku').value, cases = toNumber(document.getElementById('liCases').value);
+    const p = State.products.find(x => x['SKU_ID'] === skuId);
+    if (cases <= 0) { toast('Enter cases > 0', 'error'); return; }
+    liList.push({ SKU_ID: skuId, name: p['Product Name'], cases }); renderList('liLines', liList);
+  });
+  document.getElementById('loSubmit').addEventListener('click', async () => {
+    if (!loList.length) { toast('Add at least one line', 'error'); return; }
+    try {
+      await API.call('logistics.loadOut', { vehicleNo: document.getElementById('loVehicle').value, items: loList.map(l => ({ SKU_ID: l.SKU_ID, Cases: l.cases, Pieces: 0 })) });
+      toast('Load-out confirmed', 'success'); loList = []; renderList('loLines', loList);
+    } catch (e) { showError(e); }
+  });
+  document.getElementById('liSubmit').addEventListener('click', async () => {
+    if (!liList.length) { toast('Add at least one line', 'error'); return; }
+    try {
+      await API.call('logistics.loadIn', { vehicleNo: document.getElementById('liVehicle').value, items: liList.map(l => ({ SKU_ID: l.SKU_ID, Cases: l.cases, Pieces: 0 })) });
+      toast('Load-in confirmed', 'success'); liList = []; renderList('liLines', liList);
+    } catch (e) { showError(e); }
+  });
+};
+</script>
+<script>
+/* =========================================================================
+   FINANCE VIEW (Payments & Cheques)
+   ========================================================================= */
+Views.finance = async (el) => {
+  const [pendingDeposit, pendingClearance, allCheques] = await Promise.all([
+    API.call('cheque.pendingDeposit'), API.call('cheque.pendingClearance'), API.call('cheque.list', {})
+  ]);
+  el.innerHTML = `
+    <div class="tabs">
+      <div class="tab active" data-tab="deposit">Pending Deposit (${pendingDeposit.length})</div>
+      <div class="tab" data-tab="clearance">Pending Clearance (${pendingClearance.length})</div>
+      <div class="tab" data-tab="all">All Cheques (${allCheques.length})</div>
+    </div>
+    <div class="panel"><div id="chequeTable"></div></div>
+  `;
+  const outletName = (id) => (State.outlets.find(o => o['OUTLET_ID'] === id) || {})['Outlet Name'] || id;
+
+  function renderTab(tab) {
+    const data = tab === 'deposit' ? pendingDeposit : tab === 'clearance' ? pendingClearance : allCheques;
+    const table = DataTable({
+      rows: data, pageSize: 20, searchFields: ['Cheque No', 'Bank Name'],
+      columns: [
+        { key: 'Cheque No', label: 'Cheque No' }, { key: 'Bank Name', label: 'Bank' },
+        { key: 'Outlet ID', label: 'Outlet', render: r => esc(outletName(r['Outlet ID'])) },
+        { key: 'Amount', label: 'Amount', align: 'right', render: r => fmtMoney(r['Amount']) },
+        { key: 'Cheque Date', label: 'Cheque Date', render: r => fmtDate(r['Cheque Date']) },
+        { key: 'Status', label: 'Status', render: r => statusPill(r['Status']) }
+      ],
+      rowActions: r => {
+        if (r['Status'] === 'RECEIVED') return `<button class="btn btn-sm" data-deposit="${esc(r['CHEQUE_ID'])}">Deposit</button> <button class="btn btn-sm btn-danger" data-return="${esc(r['CHEQUE_ID'])}">Bounced</button>`;
+        if (r['Status'] === 'DEPOSITED') return `<button class="btn btn-sm" data-clear="${esc(r['CHEQUE_ID'])}">Mark Cleared</button> <button class="btn btn-sm btn-danger" data-return="${esc(r['CHEQUE_ID'])}">Bounced</button>`;
+        return '';
+      }
+    });
+    const container = document.getElementById('chequeTable');
+    table.render(container);
+    container.onclick = async (e) => {
+      const d = e.target.dataset;
+      try {
+        if (d.deposit) { await API.call('cheque.deposit', { chequeId: d.deposit }); toast('Marked as deposited', 'success'); Router.navigate('finance'); }
+        if (d.clear) { await API.call('cheque.clear', { chequeId: d.clear }); toast('Marked as cleared', 'success'); Router.navigate('finance'); }
+        if (d.return) {
+          const remarks = prompt('Reason for bounce (optional):') || 'Bounced';
+          await API.call('cheque.markReturned', { chequeId: d.return, remarks });
+          toast('Cheque marked returned — outlet balance re-opened', 'success'); Router.navigate('finance');
+        }
+      } catch (err) { showError(err); }
+    };
+  }
+  await State.refreshLookups();
+  renderTab('deposit');
+  document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(x => x.classList.remove('active')); t.classList.add('active'); renderTab(t.dataset.tab);
+  }));
+};
+</script>
+
+<script>
+/* =========================================================================
+   REPORTS VIEW
+   ========================================================================= */
+Views.reports = async (el) => {
+  el.innerHTML = `
+    <div class="tabs">
+      <div class="tab active" data-r="receivable">Outstanding — Outlets</div>
+      <div class="tab" data-r="payable">Outstanding — Suppliers</div>
+      <div class="tab" data-r="gst">GST Summary</div>
+      <div class="tab" data-r="stock">Stock Position</div>
+      <div class="tab" data-r="byOutlet">Sales by Outlet</div>
+      <div class="tab" data-r="byProduct">Sales by Product</div>
+    </div>
+    <div class="panel"><div id="reportBody"></div></div>`;
+
+  async function render(tab) {
+    const body = document.getElementById('reportBody');
+    body.innerHTML = '<div class="empty-state">Loading…</div>';
+    if (tab === 'receivable') {
+      const rows = await API.call('report.outstandingByOutlet');
+      DataTable({ rows, pageSize: 25, searchFields: ['Outlet Name'], columns: [
+        { key: 'Outlet Name', label: 'Outlet' }, { key: 'Beat', label: 'Beat' },
+        { key: 'Credit Limit', label: 'Limit', align: 'right', render: r => fmtMoney(r['Credit Limit']) },
+        { key: 'Outstanding', label: 'Outstanding', align: 'right', render: r => fmtMoney(r['Outstanding']) }
+      ] }).render(body);
+    } else if (tab === 'payable') {
+      const rows = await API.call('report.outstandingBySupplier');
+      DataTable({ rows, pageSize: 25, searchFields: ['Supplier Name'], columns: [
+        { key: 'Supplier Name', label: 'Supplier' }, { key: 'Outstanding', label: 'Payable', align: 'right', render: r => fmtMoney(r['Outstanding']) }
+      ] }).render(body);
+    } else if (tab === 'gst') {
+      const from = new Date(); from.setDate(1);
+      const g = await API.call('report.gstSummary', { fromDate: from.toISOString().slice(0, 10), toDate: todayIso() });
+      body.innerHTML = `
+        <p class="page-sub">This month, output tax on sales vs input tax credit on purchases:</p>
+        <div class="kpi-grid">
+          <div class="kpi-card"><div class="kpi-label">Output CGST</div><div class="kpi-value">${fmtMoney(g.outputCGST)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Output SGST</div><div class="kpi-value">${fmtMoney(g.outputSGST)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Output IGST</div><div class="kpi-value">${fmtMoney(g.outputIGST)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Input CGST</div><div class="kpi-value">${fmtMoney(g.inputCGST)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Input SGST</div><div class="kpi-value">${fmtMoney(g.inputSGST)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Input IGST</div><div class="kpi-value">${fmtMoney(g.inputIGST)}</div></div>
+        </div>`;
+    } else if (tab === 'stock') {
+      const rows = await API.call('report.stockPosition');
+      DataTable({ rows, pageSize: 30, searchFields: ['Product Name', 'Brand'], columns: [
+        { key: 'Product Name', label: 'Product' }, { key: 'Brand', label: 'Brand' },
+        { key: 'Stock Cases', label: 'Cases', align: 'right' }, { key: 'Stock Pieces', label: 'Pieces', align: 'right' },
+        { key: 'Low Stock', label: 'Status', render: r => r['Low Stock'] ? statusPill('LOW STOCK') : statusPill('OK') }
+      ] }).render(body);
+    } else if (tab === 'byOutlet') {
+      const rows = await API.call('report.salesByOutlet', {});
+      DataTable({ rows, pageSize: 25, searchFields: ['outletName'], columns: [
+        { key: 'outletName', label: 'Outlet' }, { key: 'total', label: 'Total Sales', align: 'right', render: r => fmtMoney(r.total) }
+      ] }).render(body);
+    } else if (tab === 'byProduct') {
+      const rows = await API.call('report.salesByProduct', {});
+      DataTable({ rows, pageSize: 25, searchFields: ['name'], columns: [
+        { key: 'name', label: 'Product' }, { key: 'pieces', label: 'Qty Sold', align: 'right' },
+        { key: 'value', label: 'Sales Value', align: 'right', render: r => fmtMoney(r.value) }
+      ] }).render(body);
+    }
+  }
+  render('receivable');
+  document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(x => x.classList.remove('active')); t.classList.add('active'); render(t.dataset.r);
+  }));
+};
+</script>
+<script>
+/* =========================================================================
+   DATA IMPORT VIEW
+   Paste-CSV workflow (no Drive picker needed): open the CSV in any text
+   editor or Google Sheets, select all, paste here. Works identically for
+   SKU_Master_Clean.csv, Outlet_Master_Clean.csv, and a flattened
+   May-June archive export -- see the format note on each card.
+   ========================================================================= */
+Views.importData = async (el) => {
+  const [history, sheetUrls] = await Promise.all([API.call('import.history'), API.call('import.sheetUrls')]);
+  const sheetLink = (info) => info.url
+    ? `<a href="${esc(info.url)}" target="_top" class="btn btn-sm" style="text-decoration:none">Open "${esc(info.name)}" Tab →</a>`
+    : `<span class="field-hint">Tab "${esc(info.name)}" will be created automatically the first time you open this page after Initialize Workbook.</span>`;
+
+  el.innerHTML = `
+    <div class="panel" style="border-color:var(--accent)">
+      <h2 class="section-title" style="margin-top:0">How this works — one step, not two</h2>
+      <p class="page-sub" style="margin:0">
+        Paste your CSV data directly into the matching sheet tab below (native Google Sheets paste —
+        handles thousands of rows instantly, no size limit to worry about), then click <b>Import Now</b>.
+        Nothing is copy-pasted into this window anymore — the app reads the tab directly, so there's no
+        large text transfer to wait on.
+      </p>
+    </div>
+
+    <div class="grid-2">
+      <div class="panel">
+        <h1 class="page-title">SKU Master</h1>
+        <p class="page-sub">Columns: <code>SKU Code ID, item_name, brand, packaging, volume_ml, case_pack, mrp, GST, hsn_code</code></p>
+        <div class="panel-row" style="margin-top:10px">
+          ${sheetLink(sheetUrls.SKU)}
+          <button class="btn btn-primary" id="btnImportSku">Import Now</button>
+        </div>
+      </div>
+      <div class="panel">
+        <h1 class="page-title">Outlet Master</h1>
+        <p class="page-sub">Columns: <code>outlet_id, outlet_name, area, beat, active, outlet_type, mobile, gstn, lat, lng, pincode, city, state</code></p>
+        <div class="panel-row" style="margin-top:10px">
+          ${sheetLink(sheetUrls.OUTLET)}
+          <button class="btn btn-primary" id="btnImportOutlet">Import Now</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h1 class="page-title">Archive Sales (May–June Day Book)</h1>
+      <p class="page-sub">
+        Columns: <code>Outlet Name, Voucher No, Sales Date, Product Name, Quantity, Rate (Including Tax), GST%</code> —
+        one row per invoice line, quantity and rate in CASES (matching how this business's own invoices are written).
+        If your Tally export is the raw multi-row voucher dump, flatten it to this shape first (a QUERY/pivot in a
+        scratch sheet), since Apps Script can't read the original .xlsx structure directly. Archived sales stay
+        separate from live Sales and never affect current stock or ledgers.
+      </p>
+      <div class="panel-row" style="margin-top:10px">
+        ${sheetLink(sheetUrls.ARCHIVE)}
+        <button class="btn btn-primary" id="btnImportArchive">Import Now</button>
+      </div>
+      <div class="panel-row" style="margin-top:0;margin-bottom:0;border-top:1px solid var(--border);padding-top:14px">
+        <div>
+          <b>Standard Rate Card</b>
+          <p class="page-sub" style="margin:2px 0 0">Once archive data is imported, derive Outlet × Product standard rates (most common historical rate wins) for use on every Sales invoice from 1 July onward.</p>
+        </div>
+        <button class="btn btn-primary" id="btnDeriveRates">Derive Standard Rates</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2 class="section-title" style="margin-top:0">Manage Schemes</h2>
+      <p class="page-sub">A product can only carry free goods on a Sales line while it has an active scheme here.</p>
+      <div id="schemeManager"></div>
+    </div>
+
+    <div class="panel">
+      <h2 class="section-title" style="margin-top:0">Import History</h2>
+      <table class="data-table">
+        <thead><tr><th>Type</th><th>Source</th><th style="text-align:right">Read</th><th style="text-align:right">Inserted</th><th style="text-align:right">Updated</th><th style="text-align:right">Skipped</th><th>When</th></tr></thead>
+        <tbody>${history.length ? history.map(h => `<tr><td>${esc(h['Import Type'])}</td><td>${esc(h['File Name'])}</td>
+          <td class="num">${h['Rows Read']}</td><td class="num">${h['Rows Inserted']}</td><td class="num">${h['Rows Updated']}</td><td class="num">${h['Rows Skipped']}</td>
+          <td>${fmtDate(h['Finished On'])}</td></tr>`).join('') : `<tr><td colspan="7"><div class="empty-state">No imports yet</div></td></tr>`}</tbody>
+      </table>
+    </div>
+  `;
+
+  document.getElementById('btnImportSku').addEventListener('click', async (e) => {
+    e.target.disabled = true; e.target.textContent = 'Importing…';
+    try {
+      const r = await API.call('import.skuFromSheet', {});
+      toast(`Imported: ${r.inserted} new, ${r.updated} updated, ${r.skipped} skipped`, 'success');
+      Router.navigate('importData');
+    } catch (err) { showError(err); e.target.disabled = false; e.target.textContent = 'Import Now'; }
+  });
+  document.getElementById('btnImportOutlet').addEventListener('click', async (e) => {
+    e.target.disabled = true; e.target.textContent = 'Importing…';
+    try {
+      const r = await API.call('import.outletFromSheet', {});
+      toast(`Imported: ${r.inserted} new, ${r.updated} updated, ${r.skipped} skipped`, 'success');
+      Router.navigate('importData');
+    } catch (err) { showError(err); e.target.disabled = false; e.target.textContent = 'Import Now'; }
+  });
+  document.getElementById('btnImportArchive').addEventListener('click', async (e) => {
+    e.target.disabled = true; e.target.textContent = 'Importing…';
+    try {
+      const r = await API.call('archive.importFromSheet', {});
+      toast(`Archived ${r.inserted} invoice(s), ${r.lineItemsImported} line(s). ${r.unmatchedOutlets} outlet name(s) unmatched.`, 'success');
+      Router.navigate('importData');
+    } catch (err) { showError(err); e.target.disabled = false; e.target.textContent = 'Import Now'; }
+  });
+  document.getElementById('btnDeriveRates').addEventListener('click', async () => {
+    try {
+      const r = await API.call('standardRate.deriveFromArchive');
+      toast(`Rate card updated: ${r.inserted} new, ${r.updated} refreshed from ${r.pairsFound} outlet×product pairs`, 'success');
+    } catch (e) { showError(e); }
+  });
+
+  await renderSchemeManager();
+};
+
+async function renderSchemeManager() {
+  await State.refreshLookups();
+  const schemes = await API.call('scheme.list', {});
+  const container = document.getElementById('schemeManager');
+  container.innerHTML = `
+    <div class="form-grid cols-4" style="align-items:end;margin-bottom:14px">
+      <div class="field" style="grid-column:1/2"><label class="field-label">Product</label>
+        <select id="schemeSku">${State.products.map(p => `<option value="${esc(p['SKU_ID'])}">${esc(p['Product Name'])}</option>`).join('')}</select></div>
+      <div class="field"><label class="field-label">Buy (Cases)</label><input type="number" id="schemeTrigger" value="10"></div>
+      <div class="field"><label class="field-label">Free (Cases)</label><input type="number" id="schemeFree" value="1"></div>
+      <div class="field"><button class="btn btn-primary" id="btnAddScheme" style="width:100%">+ Add Scheme</button></div>
+    </div>
+    <table class="data-table">
+      <thead><tr><th>Product</th><th>Scheme</th><th style="text-align:right">Buy</th><th style="text-align:right">Free</th><th>Status</th><th></th></tr></thead>
+      <tbody>${schemes.length ? schemes.map(s => {
+        const p = State.products.find(x => x['SKU_ID'] === s['SKU_ID']);
+        return `<tr><td>${esc(p ? p['Product Name'] : s['SKU_ID'])}</td><td>${esc(s['Scheme Name'])}</td>
+          <td class="num">${s['Buy Trigger (Cases)']}</td><td class="num">${s['Free Qty (Cases)']}</td>
+          <td>${statusPill(s['Status'])}</td><td class="num"><button class="btn btn-sm btn-danger" data-del-scheme="${esc(s['SCHEME_ID'])}">Remove</button></td></tr>`;
+      }).join('') : `<tr><td colspan="6"><div class="empty-state">No schemes configured — free goods are blocked on every line until one exists</div></td></tr>`}</tbody>
+    </table>`;
+
+  container.querySelector('#btnAddScheme').addEventListener('click', async () => {
+    const skuId = container.querySelector('#schemeSku').value;
+    const product = State.products.find(p => p['SKU_ID'] === skuId);
+    try {
+      await API.call('scheme.save', {
+        'SKU_ID': skuId, 'Scheme Name': `Buy ${container.querySelector('#schemeTrigger').value} Get ${container.querySelector('#schemeFree').value} — ${product['Product Name']}`,
+        'Buy Trigger (Cases)': container.querySelector('#schemeTrigger').value, 'Free Qty (Cases)': container.querySelector('#schemeFree').value
+      });
+      toast('Scheme added', 'success'); renderSchemeManager();
+    } catch (e) { showError(e); }
+  });
+  container.querySelectorAll('[data-del-scheme]').forEach(btn => btn.addEventListener('click', async () => {
+    if (!confirm('Remove this scheme? Free goods will no longer be allowed for this product.')) return;
+    try { await API.call('scheme.delete', { id: btn.dataset.delScheme }); toast('Scheme removed', 'success'); renderSchemeManager(); }
+    catch (e) { showError(e); }
+  }));
+}
+</script>
+<script>
+/* =========================================================================
+   ARCHIVE VIEW — read-only browse of pre-July (May-June Day Book) sales.
+   Kept fully separate from live Sales: never touches current stock or
+   ledgers, exists purely as historical reference and as the source data
+   for the Standard Rate Card derivation.
+   ========================================================================= */
+Views.archive = async (el) => {
+  const rows = await API.call('archive.list', {});
+  el.innerHTML = `
+    <div class="panel">
+      <div class="panel-row">
+        <div>
+          <h1 class="page-title">Archive — May–June Sales</h1>
+          <p class="page-sub" style="margin:0">${rows.length} historical invoice(s) imported from the old Day Book. Read-only — does not affect live stock, ledgers, or the Dashboard.</p>
+        </div>
+        <button class="btn" id="btnGoToImport">Import More Archive Data →</button>
+      </div>
+      ${rows.length ? `<div id="archiveTable"></div>` : `
+        <div class="empty-state">
+          No archived sales yet.<br>
+          <span style="font-size:12px">Go to <b>Data Import</b> to paste a flattened May-June CSV export, then come back here.</span>
+        </div>`}
+    </div>`;
+
+  if (!rows.length) {
+    document.getElementById('btnGoToImport').addEventListener('click', () => Router.navigate('importData'));
+    return;
+  }
+
+  const outletName = (id) => { const o = State.outlets.find(x => x['OUTLET_ID'] === id); return o ? o['Outlet Name'] : null; };
+  await State.refreshLookups();
+
+  const table = DataTable({
+    rows, pageSize: 30, searchFields: ['Outlet Name Text', 'Voucher No'],
+    columns: [
+      { key: 'Voucher No', label: 'Voucher #' },
+      { key: 'Sales Date', label: 'Date', render: r => fmtDate(r['Sales Date']) },
+      { key: 'Outlet Name Text', label: 'Outlet', render: r => {
+          const matched = outletName(r['Outlet ID']);
+          return matched ? esc(matched) : `${esc(r['Outlet Name Text'])} ${pill('UNMATCHED', 'amber')}`;
+        } },
+      { key: 'Taxable Amount', label: 'Taxable', align: 'right', render: r => fmtMoney(r['Taxable Amount']) },
+      { key: 'CGST', label: 'CGST', align: 'right', render: r => fmtMoney(r['CGST']) },
+      { key: 'SGST', label: 'SGST', align: 'right', render: r => fmtMoney(r['SGST']) },
+      { key: 'Invoice Total', label: 'Total', align: 'right', render: r => fmtMoney(r['Invoice Total']) }
+    ],
+    rowActions: r => `<button class="btn btn-sm" data-view-archive="${esc(r['ARCHIVE_SALES_ID'])}">Lines</button>`
+  });
+  table.render(document.getElementById('archiveTable'));
+
+  document.getElementById('archiveTable').addEventListener('click', async e => {
+    const id = e.target.dataset.viewArchive;
+    if (!id) return;
+    const header = rows.find(r => r['ARCHIVE_SALES_ID'] === id);
+    const items = await API.call('archive.items', { archiveSalesId: id });
+    openModal(`Archived Invoice — ${header['Voucher No']}`, `
+      <div style="font-size:13px;color:var(--text-dim);margin-bottom:12px">
+        <b style="color:var(--text)">${esc(header['Outlet Name Text'])}</b> · ${fmtDate(header['Sales Date'])}
+      </div>
+      <table class="data-table">
+        <thead><tr><th>Product (as in Day Book)</th><th>Matched SKU</th><th style="text-align:right">Qty</th><th style="text-align:right">Rate (Incl. Tax)</th><th style="text-align:right">GST%</th><th style="text-align:right">Line Total</th></tr></thead>
+        <tbody>${items.map(it => {
+          const p = State.products.find(x => x['SKU_ID'] === it['SKU_ID']);
+          return `<tr><td>${esc(it['Product Name Text'])}</td>
+            <td>${p ? esc(p['Product Name']) : pill('UNMATCHED', 'amber')}</td>
+            <td class="num">${it['Quantity']}</td><td class="num">${fmtMoney(it['Rate (Including Tax)'])}</td>
+            <td class="num">${it['GST%']}%</td><td class="num">${fmtMoney(it['Line Total'])}</td></tr>`;
+        }).join('')}</tbody>
+      </table>
+    `);
+  });
+};
+</script>

@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <title>Swadraj DMS ERP</title>
+  <?!= include('Styles'); ?>
+</head>
+<body>
+  <div id="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">SA</div>
+        <div class="brand-text">
+          <div class="brand-name">Swadraj DMS</div>
+          <div class="brand-sub">Distribution ERP</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <div class="nav-group-label">Overview</div>
+        <button class="nav-item active" data-view="dashboard">📊 Dashboard</button>
+
+        <div class="nav-group-label">Masters</div>
+        <button class="nav-item" data-view="products">📦 Products</button>
+        <button class="nav-item" data-view="suppliers">🏭 Suppliers</button>
+        <button class="nav-item" data-view="outlets">🏪 Outlets</button>
+        <button class="nav-item" data-view="vehicles">🚚 Vehicles</button>
+
+        <div class="nav-group-label">Transactions</div>
+        <button class="nav-item" data-view="purchase">🛒 Purchase</button>
+        <button class="nav-item" data-view="sales">🧾 Sales / Billing</button>
+        <button class="nav-item" data-view="logistics">📍 Logistics</button>
+        <button class="nav-item" data-view="finance">💰 Payments &amp; Cheques</button>
+
+        <div class="nav-group-label">Insights</div>
+        <button class="nav-item" data-view="reports">📈 Reports</button>
+        <button class="nav-item" data-view="archive">🗄️ Archive (May–Jun)</button>
+        <button class="nav-item" data-view="importData">⬆️ Data Import</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div id="clock" class="clock"></div>
+        <div class="version">v<?!= appVersion ?></div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-title" id="viewTitle">Dashboard</div>
+        <div class="topbar-actions">
+          <input id="globalSearch" class="search-input" placeholder="Quick search... (products, outlets, suppliers)" />
+        </div>
+      </header>
+
+      <div id="toast" class="toast"></div>
+      <div id="view" class="view"></div>
+    </main>
+  </div>
+
+  <?!= include('Scripts'); ?>
+</body>
+</html>
