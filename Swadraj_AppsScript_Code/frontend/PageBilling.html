@@ -1,0 +1,231 @@
+<script>
+  registerPage('billing', function (main) {
+    let selectedOutlet = null;
+    let cart = []; // { skuId, productName, hsnCode, gstPercent, quantityCases, rateInclTax, isFree, discountAmount }
+
+    main.innerHTML =
+      '<div class="eyebrow">Operations</div>' +
+      '<div class="page-title">Billing</div>' +
+      '<div class="page-subtitle">Rates default to the Standard Rate Card (tax-inclusive). The printed receipt shows Net Rate + GST — the standard rate is only the input used to calculate it.</div>' +
+      '<div class="card">' +
+        '<div class="field"><label>Outlet</label>' +
+          '<div class="search-box"><input id="outlet-search" placeholder="Search outlet name, beat, or area…" autocomplete="off">' +
+          '<div class="search-results" id="outlet-results" style="display:none;"></div></div>' +
+        '</div>' +
+        '<div id="outlet-info"></div>' +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="section-title">Add Product</div>' +
+        '<div class="field"><div class="search-box"><input id="product-search" placeholder="Quick search: e.g. &quot;bailey 1&quot;, &quot;frooti 150&quot;, brand, or SKU…" autocomplete="off">' +
+        '<div class="search-results" id="product-results" style="display:none;"></div></div></div>' +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="section-title">Cart <span class="count" id="cart-count">0 items</span></div>' +
+        '<div id="cart-lines"><div class="empty-state">No items added yet.</div></div>' +
+      '</div>' +
+      '<div class="card" id="totals-card" style="display:none;">' +
+        '<div class="grid-2">' +
+          '<div>' +
+            '<div class="section-title">Payment</div>' +
+            '<div class="field-row-3">' +
+              '<div class="field"><label>Cash</label><input id="pay-cash" type="number" value="0"></div>' +
+              '<div class="field"><label>UPI</label><input id="pay-upi" type="number" value="0"></div>' +
+              '<div class="field"><label>Cheque</label><input id="pay-cheque" type="number" value="0"></div>' +
+            '</div>' +
+            '<button class="btn" id="btn-create-invoice" style="width:100%; justify-content:center; margin-top:8px;">Create Invoice</button>' +
+          '</div>' +
+          '<div><div class="section-title">Summary (Net Rate + GST)</div><div class="totals-box" id="totals-box"></div></div>' +
+        '</div>' +
+      '</div>';
+
+    // ---------- Outlet search ----------
+    const outletSearchInput = document.getElementById('outlet-search');
+    outletSearchInput.addEventListener('input', function () {
+      const q = this.value;
+      getOutletsCached().then(function (all) {
+        const results = smartSearch(all, q, ['Outlet_Name', 'Outlet_Code', 'Beat', 'Area']);
+        const box = document.getElementById('outlet-results');
+        if (!q || results.length === 0) { box.style.display = 'none'; return; }
+        box.innerHTML = results.map(function (o) {
+          return '<div class="search-result-item" data-code="' + escapeHtml(o.Outlet_Code) + '">' +
+            '<div class="name">' + escapeHtml(o.Outlet_Name) + '</div>' +
+            '<div class="meta">' + escapeHtml(o.Beat || 'Unassigned') + ' &middot; ' + escapeHtml(o.Outlet_Type || '') +
+            (o.Outlet_Status && o.Outlet_Status !== 'Active' ? ' &middot; <span class="badge negative">' + escapeHtml(o.Outlet_Status) + '</span>' : '') +
+            '</div></div>';
+        }).join('');
+        box.style.display = 'block';
+        box.querySelectorAll('.search-result-item').forEach(function (el) {
+          el.addEventListener('click', function () {
+            const code = el.getAttribute('data-code');
+            getOutletsCached().then(function (all2) {
+              selectedOutlet = all2.filter(function (o) { return o.Outlet_Code === code; })[0];
+              outletSearchInput.value = selectedOutlet.Outlet_Name;
+              box.style.display = 'none';
+              renderOutletInfo();
+            });
+          });
+        });
+      });
+    });
+
+    function renderOutletInfo() {
+      if (!selectedOutlet) { document.getElementById('outlet-info').innerHTML = ''; return; }
+      call('api_getOutletLedger', selectedOutlet.Outlet_Code).then(function (ledger) {
+        const balance = ledger.length ? Number(ledger[ledger.length - 1].Running_Balance) : 0;
+        document.getElementById('outlet-info').innerHTML =
+          '<div class="stat-strip">' +
+            '<div class="stat"><div class="n">' + escapeHtml(selectedOutlet.Rate_Tier || 'Standard') + '</div><div class="l">Rate Tier</div></div>' +
+            '<div class="stat"><div class="n">' + fmtCurrency(balance) + '</div><div class="l">Current Outstanding</div></div>' +
+            '<div class="stat"><div class="n">' + fmtCurrency(selectedOutlet.Credit_Limit) + '</div><div class="l">Credit Limit</div></div>' +
+            '<div class="stat"><div class="n">' + escapeHtml(selectedOutlet.Outlet_Status || 'Active') + '</div><div class="l">Status</div></div>' +
+          '</div>';
+      });
+    }
+
+    // ---------- Product search ----------
+    const productSearchInput = document.getElementById('product-search');
+    productSearchInput.addEventListener('input', function () {
+      const q = this.value;
+      getProductsCached().then(function (all) {
+        const results = smartSearch(all, q, ['SKU_ID', 'Product_Name', 'Brand', 'Volume_ML', 'MRP_Per_Piece']);
+        const box = document.getElementById('product-results');
+        if (!q || results.length === 0) { box.style.display = 'none'; return; }
+        box.innerHTML = results.map(function (p) {
+          return '<div class="search-result-item" data-sku="' + escapeHtml(p.SKU_ID) + '">' +
+            '<div class="name">' + escapeHtml(p.Product_Name) + ' <span class="quick-code">' + escapeHtml(p.SKU_ID) + '</span></div>' +
+            '<div class="meta">' + escapeHtml(p.Brand) + ' &middot; GST ' + p.GST_Percent + '% &middot; Case ' + p.Case_Pack + ' pcs</div>' +
+            '</div>';
+        }).join('');
+        box.style.display = 'block';
+        box.querySelectorAll('.search-result-item').forEach(function (el) {
+          el.addEventListener('click', function () { addToCart(el.getAttribute('data-sku')); box.style.display = 'none'; productSearchInput.value = ''; });
+        });
+      });
+    });
+
+    function addToCart(skuId) {
+      if (!selectedOutlet) { toast('Select an outlet first', 'error'); return; }
+      Promise.all([getProductsCached(), call('api_getStandardRate', skuId, selectedOutlet.Outlet_Code), call('api_checkFreeEligibility', skuId)])
+        .then(function (results) {
+          const products = results[0], standardRate = results[1], freeEligibility = results[2];
+          const product = products.filter(function (p) { return p.SKU_ID === skuId; })[0];
+          cart.push({
+            skuId: skuId, productName: product.Product_Name, hsnCode: product.HSN_Code,
+            gstPercent: Number(product.GST_Percent), quantityCases: 1, rateInclTax: standardRate,
+            isFree: false, discountAmount: 0, freeEligibility: freeEligibility
+          });
+          renderCart();
+        }).catch(function (err) { toast(err.message || String(err), 'error'); });
+    }
+
+    function renderCart() {
+      const cartLinesEl = document.getElementById('cart-lines');
+      document.getElementById('cart-count').textContent = cart.length + ' item' + (cart.length === 1 ? '' : 's');
+      if (cart.length === 0) {
+        cartLinesEl.innerHTML = '<div class="empty-state">No items added yet.</div>';
+        document.getElementById('totals-card').style.display = 'none';
+        return;
+      }
+      cartLinesEl.innerHTML = cart.map(function (line, i) {
+        const netRate = line.gstPercent > 0 ? round2(line.rateInclTax / (1 + line.gstPercent / 100)) : line.rateInclTax;
+        const freeOption = line.freeEligibility && line.freeEligibility.eligible
+          ? '<label style="display:flex;align-items:center;gap:5px;font-size:11.5px;font-weight:500;"><input type="checkbox" data-i="' + i + '" class="free-toggle" ' + (line.isFree ? 'checked' : '') + ' style="width:auto;"> Mark free (scheme: ' + line.freeEligibility.availableFreeCases + ' avail.)</label>'
+          : '';
+        return '<div class="cart-line">' +
+          '<div><div class="name">' + escapeHtml(line.productName) + '</div>' +
+          '<div class="meta">Net Rate ' + fmtCurrency(netRate) + ' + GST ' + line.gstPercent + '% = ' + fmtCurrency(line.rateInclTax) + '/case</div>' +
+          freeOption + '</div>' +
+          '<div><label style="font-size:10px;">Qty (cases)</label><input type="number" class="qty-input" data-i="' + i + '" value="' + line.quantityCases + '" min="1"></div>' +
+          '<div><label style="font-size:10px;">Rate (Std, Incl.Tax)</label><input type="number" class="rate-input" data-i="' + i + '" value="' + line.rateInclTax + '" ' + (line.isFree ? 'disabled' : '') + '></div>' +
+          '<div><label style="font-size:10px;">Discount ₹</label><input type="number" class="discount-input" data-i="' + i + '" value="' + line.discountAmount + '" ' + (line.isFree ? 'disabled' : '') + '></div>' +
+          '<button class="btn ghost remove-line" data-i="' + i + '">✕</button>' +
+          '</div>';
+      }).join('');
+
+      cartLinesEl.querySelectorAll('.qty-input').forEach(function (el) {
+        el.addEventListener('change', function () { cart[Number(this.getAttribute('data-i'))].quantityCases = Number(this.value); renderCart(); });
+      });
+      cartLinesEl.querySelectorAll('.rate-input').forEach(function (el) {
+        el.addEventListener('change', function () { cart[Number(this.getAttribute('data-i'))].rateInclTax = Number(this.value); renderCart(); });
+      });
+      cartLinesEl.querySelectorAll('.discount-input').forEach(function (el) {
+        el.addEventListener('change', function () { cart[Number(this.getAttribute('data-i'))].discountAmount = Number(this.value); renderCart(); });
+      });
+      cartLinesEl.querySelectorAll('.free-toggle').forEach(function (el) {
+        el.addEventListener('change', function () { cart[Number(this.getAttribute('data-i'))].isFree = this.checked; renderCart(); });
+      });
+      cartLinesEl.querySelectorAll('.remove-line').forEach(function (el) {
+        el.addEventListener('click', function () { cart.splice(Number(this.getAttribute('data-i')), 1); renderCart(); });
+      });
+
+      renderTotals();
+    }
+
+    function round2(n) { return Math.round((n + Number.EPSILON) * 100) / 100; }
+
+    function computeTaxSummary() {
+      const slabs = {};
+      cart.forEach(function (line) {
+        if (line.isFree) return;
+        const rowTotal = round2(line.quantityCases * line.rateInclTax - line.discountAmount);
+        slabs[line.gstPercent] = (slabs[line.gstPercent] || 0) + rowTotal;
+      });
+      let taxableValue = 0, totalTax = 0;
+      Object.keys(slabs).forEach(function (gstStr) {
+        const gst = Number(gstStr), sum = slabs[gstStr];
+        const taxable = sum / (1 + gst / 100);
+        taxableValue += taxable; totalTax += (sum - taxable);
+      });
+      taxableValue = round2(taxableValue); totalTax = round2(totalTax);
+      const grandTotal = Math.round(taxableValue + totalTax);
+      return { taxableValue: taxableValue, totalTax: totalTax, grandTotal: grandTotal, roundOff: round2(grandTotal - (taxableValue + totalTax)) };
+    }
+
+    function renderTotals() {
+      const t = computeTaxSummary();
+      document.getElementById('totals-card').style.display = 'block';
+      document.getElementById('totals-box').innerHTML =
+        '<div class="row"><span>Net Rate Value (excl. GST)</span><span>' + fmtCurrency(t.taxableValue) + '</span></div>' +
+        '<div class="row"><span>GST (CGST + SGST)</span><span>' + fmtCurrency(t.totalTax) + '</span></div>' +
+        '<div class="row"><span>Round Off</span><span>' + fmtCurrency(t.roundOff) + '</span></div>' +
+        '<div class="row grand"><span>Grand Total</span><span>' + fmtCurrency(t.grandTotal) + '</span></div>';
+    }
+
+    document.getElementById('btn-create-invoice').addEventListener('click', function () {
+      if (!selectedOutlet) { toast('Select an outlet first', 'error'); return; }
+      if (cart.length === 0) { toast('Add at least one product', 'error'); return; }
+      const btn = this;
+      btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Creating…';
+
+      const payload = {
+        outletCode: selectedOutlet.Outlet_Code,
+        items: cart.map(function (line) {
+          return line.isFree
+            ? { skuId: line.skuId, quantityCases: line.quantityCases, isFree: true }
+            : { skuId: line.skuId, quantityCases: line.quantityCases, rateInclTax: line.rateInclTax, discountAmount: line.discountAmount };
+        }),
+        cashReceived: Number(document.getElementById('pay-cash').value || 0),
+        upiReceived: Number(document.getElementById('pay-upi').value || 0),
+        chequeReceived: Number(document.getElementById('pay-cheque').value || 0)
+      };
+
+      call('api_createInvoice', payload).then(function (result) {
+        toast('Invoice ' + result.invoiceNo + ' created — ' + fmtCurrency(result.grandTotal), 'success');
+        cart = []; selectedOutlet = null; outletSearchInput.value = '';
+        document.getElementById('outlet-info').innerHTML = '';
+        renderCart();
+        btn.disabled = false; btn.textContent = 'Create Invoice';
+      }).catch(function (err) {
+        toast(err.message || String(err), 'error');
+        btn.disabled = false; btn.textContent = 'Create Invoice';
+      });
+    });
+
+    document.addEventListener('click', function (e) {
+      if (!e.target.closest('.search-box')) {
+        document.getElementById('outlet-results').style.display = 'none';
+        document.getElementById('product-results').style.display = 'none';
+      }
+    });
+  });
+</script>

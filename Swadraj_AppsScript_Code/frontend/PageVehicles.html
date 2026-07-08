@@ -1,0 +1,29 @@
+<script>
+  registerPage('vehicles', function (main) {
+    main.innerHTML =
+      '<div class="eyebrow">Operations</div>' +
+      '<div class="page-title">Vehicles</div>' +
+      '<div class="page-subtitle">Rajgad, Sinhgad, Purandar — one session per vehicle per day. "Sold" is derived automatically from today\'s invoices, not re-entered.</div>' +
+      '<div id="vehicle-cards" class="kpi-grid"></div>' +
+      '<div class="card"><div class="section-title">Today\'s Sessions</div><div id="vehicle-table"></div></div>';
+
+    call('api_getVehicleTodaySummary').then(function (rows) {
+      document.getElementById('vehicle-cards').innerHTML = rows.map(function (v) {
+        const tone = v.sessionStatus === 'Open' ? 'good' : (v.sessionStatus === 'Not Opened' ? 'warn' : '');
+        return '<div class="kpi-card ' + tone + '"><div class="label">' + escapeHtml(v.vehicleName) + '</div>' +
+          '<div class="value" style="font-size:16px;">' + escapeHtml(v.sessionStatus) + '</div></div>';
+      }).join('');
+
+      document.getElementById('vehicle-table').innerHTML =
+        '<table><thead><tr><th>Vehicle</th><th>Status</th><th>Bills Today</th><th>Sales</th><th>Collected</th></tr></thead><tbody>' +
+        rows.map(function (v) {
+          return '<tr><td>' + escapeHtml(v.vehicleName) + '</td><td><span class="badge ' +
+            (v.sessionStatus === 'Open' ? 'ok' : 'unassigned') + '">' + escapeHtml(v.sessionStatus) + '</span></td>' +
+            '<td class="num">' + v.billsToday + '</td><td class="num">' + fmtCurrency(v.sales) + '</td>' +
+            '<td class="num">' + fmtCurrency(v.collected) + '</td></tr>';
+        }).join('') + '</tbody></table>';
+    }).catch(function (err) {
+      document.getElementById('vehicle-table').innerHTML = '<div class="empty-state">Error: ' + escapeHtml(err.message || err) + '</div>';
+    });
+  });
+</script>

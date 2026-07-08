@@ -1,0 +1,126 @@
+<script>
+  registerPage('documents', function (main) {
+    main.innerHTML =
+      '<div class="eyebrow">Document Vault &middot; Foundation Phase</div>' +
+      '<div class="page-title">Documents</div>' +
+      '<div class="page-subtitle">Upload and version control only in this phase — full-text search, OCR auto-tagging, and approval workflows are the next check-in.</div>' +
+      '<div id="dv-role-banner"></div>' +
+      '<div class="card" id="dv-upload-card">' +
+        '<div class="section-title">Upload New Document</div>' +
+        '<div class="field-row">' +
+          '<div class="field"><label>Title</label><input id="dv-title" placeholder="e.g. Anmol Agro Purchase Invoice - June 2026"></div>' +
+          '<div class="field"><label>Category</label><input id="dv-category" placeholder="e.g. Supplier Invoices"></div>' +
+        '</div>' +
+        '<div class="field-row">' +
+          '<div class="field"><label>Author</label><input id="dv-author" placeholder="e.g. your name"></div>' +
+          '<div class="field"><label>Tags (comma separated)</label><input id="dv-tags" placeholder="e.g. anmol, bailey, june"></div>' +
+        '</div>' +
+        '<div class="field"><label>Description</label><textarea id="dv-description" rows="2" placeholder="Optional notes about this document"></textarea></div>' +
+        '<div class="field"><label>File</label><input id="dv-file" type="file">' +
+          '<div class="hint" id="dv-file-hint">Allowed: PDF, DOCX, DOC, XLSX, XLS, CSV, JPG, PNG — max 25MB.</div></div>' +
+        '<button class="btn" id="dv-upload-btn">Upload Document</button>' +
+      '</div>' +
+      '<div class="card">' +
+        '<div class="section-title">All Documents <span class="count" id="dv-doc-count"></span></div>' +
+        '<div id="dv-doc-table"></div>' +
+      '</div>';
+
+    call('api_dv_getCurrentUser').then(function (user) {
+      const canUpload = user.Role === 'Admin' || user.Role === 'Editor';
+      document.getElementById('dv-role-banner').innerHTML =
+        '<div class="card" style="padding:12px 16px; margin-bottom:16px; background:var(--info-bg); border-color:#BFDBFE;">' +
+        'Signed in as <b>' + escapeHtml(user.Email) + '</b> &middot; Role: <span class="badge info">' + escapeHtml(user.Role) + '</span>' +
+        (canUpload ? '' : ' &middot; Viewers can view and download but not upload.') +
+        '</div>';
+      if (!canUpload) document.getElementById('dv-upload-card').style.display = 'none';
+    }).catch(function (err) {
+      document.getElementById('dv-role-banner').innerHTML = '<div class="empty-state">Could not verify your role: ' + escapeHtml(err.message || err) + '</div>';
+    });
+
+    document.getElementById('dv-upload-btn').addEventListener('click', function () {
+      const fileInput = document.getElementById('dv-file');
+      const file = fileInput.files[0];
+      if (!file) { toast('Choose a file first', 'error'); return; }
+
+      const btn = this;
+      btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Uploading…';
+
+      const reader = new FileReader();
+      reader.onload = function () {
+        const base64Data = reader.result.split(',')[1]; // strip the data:mime;base64, prefix
+        const payload = {
+          fileName: file.name, mimeType: file.type || 'application/octet-stream', base64Data: base64Data,
+          title: document.getElementById('dv-title').value, category: document.getElementById('dv-category').value,
+          author: document.getElementById('dv-author').value, tags: document.getElementById('dv-tags').value,
+          description: document.getElementById('dv-description').value
+        };
+        call('api_dv_uploadNewDocument', payload).then(function (result) {
+          toast('Uploaded — document ' + result.documentUid, 'success');
+          ['dv-title', 'dv-category', 'dv-author', 'dv-tags', 'dv-description'].forEach(function (id) { document.getElementById(id).value = ''; });
+          fileInput.value = '';
+          loadDocuments();
+        }).catch(function (err) {
+          toast(err.message || String(err), 'error');
+        }).finally(function () {
+          btn.disabled = false; btn.textContent = 'Upload Document';
+        });
+      };
+      reader.onerror = function () {
+        toast('Could not read the file', 'error');
+        btn.disabled = false; btn.textContent = 'Upload Document';
+      };
+      reader.readAsDataURL(file);
+    });
+
+    function loadDocuments() {
+      call('api_dv_listDocuments', {}).then(function (rows) {
+        document.getElementById('dv-doc-count').textContent = rows.length;
+        document.getElementById('dv-doc-table').innerHTML = rows.length ?
+          '<table><thead><tr><th>Title</th><th>Category</th><th>Author</th><th>Status</th><th>Checked Out</th><th></th></tr></thead><tbody>' +
+          rows.map(function (d) {
+            const statusCls = d.Status === 'Published' ? 'ok' : (d.Status === 'Draft' ? 'draft' : (d.Status === 'Rejected' ? 'negative' : 'pending'));
+            const checkedOut = d.Checked_Out_By ? '<span class="badge negative">' + escapeHtml(d.Checked_Out_By) + '</span>' : '<span class="badge ok">Available</span>';
+            return '<tr><td>' + escapeHtml(d.Title) + '</td><td class="muted">' + escapeHtml(d.Category || '') + '</td>' +
+              '<td class="muted">' + escapeHtml(d.Author || '') + '</td>' +
+              '<td><span class="badge ' + statusCls + '">' + escapeHtml(d.Status) + '</span></td>' +
+              '<td>' + checkedOut + '</td>' +
+              '<td><button class="btn ghost small view-doc" data-uid="' + escapeHtml(d.Row_UID) + '">View</button></td></tr>';
+          }).join('') + '</tbody></table>'
+          : '<div class="empty-state">No documents uploaded yet.</div>';
+
+        document.querySelectorAll('.view-doc').forEach(function (btn) {
+          btn.addEventListener('click', function () { viewDocument(this.getAttribute('data-uid')); });
+        });
+      }).catch(function (err) {
+        document.getElementById('dv-doc-table').innerHTML = '<div class="empty-state">Error: ' + escapeHtml(err.message || err) + '</div>';
+      });
+    }
+
+    function viewDocument(uid) {
+      call('api_dv_getDocumentDetail', uid).then(function (result) {
+        const d = result.document, versions = result.versions;
+        const versionRows = versions.map(function (v) {
+          return '<tr><td>v' + escapeHtml(v.Version_Label) + (v.Is_Major === 'TRUE' ? ' (major)' : ' (minor)') + '</td>' +
+            '<td class="muted">' + escapeHtml(v.File_Name) + '</td><td class="muted">' + escapeHtml(v.Uploaded_By) + '</td>' +
+            '<td><button class="btn small secondary download-version" data-uid="' + escapeHtml(v.Row_UID) + '">Download</button></td></tr>';
+        }).join('');
+
+        toast('Opened "' + d.Title + '" — ' + versions.length + ' version(s)', 'success');
+
+        const modalHtml = '<div class="card"><div class="section-title">' + escapeHtml(d.Title) + '</div>' +
+          '<table><thead><tr><th>Version</th><th>File</th><th>By</th><th></th></tr></thead><tbody>' + versionRows + '</tbody></table></div>';
+        const container = document.getElementById('dv-doc-table');
+        container.insertAdjacentHTML('afterbegin', modalHtml);
+        container.querySelectorAll('.download-version').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            call('api_dv_getDownloadUrl', this.getAttribute('data-uid')).then(function (res) {
+              window.open(res.url, '_blank');
+            }).catch(function (err) { toast(err.message || String(err), 'error'); });
+          });
+        });
+      }).catch(function (err) { toast(err.message || String(err), 'error'); });
+    }
+
+    loadDocuments();
+  });
+</script>

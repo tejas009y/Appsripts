@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <?!= include('Stylesheet'); ?>
+</head>
+<body>
+  <div class="scanlines"></div>
+
+  <div class="shell">
+    <!-- Desktop sidebar -->
+    <nav class="sidebar" id="sidebar">
+      <div class="sidebar-brand">
+        <div class="eyebrow">Swadraj</div>
+        <div class="title">Ops Console</div>
+      </div>
+      <div id="nav-items-desktop"></div>
+      <div class="sidebar-footer">Swadraj Agencies<br>Console v2</div>
+    </nav>
+
+    <div class="main">
+      <!-- Telemetry strip -->
+      <div class="telemetry-strip">
+        <div class="telemetry-row" id="telemetry-row"></div>
+        <div class="hazard-edge"></div>
+      </div>
+
+      <main class="content">
+        <div class="content-inner" id="view-root">
+          <!-- Active view renders here -->
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Mobile bottom tab bar -->
+  <nav class="bottom-tabs" id="bottom-tabs"></nav>
+
+  <!-- Session drill-down drawer -->
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+  <div class="drawer" id="drawer"></div>
+
+  <?!= include('JavaScript'); ?>
+</body>
+</html>

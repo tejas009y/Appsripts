@@ -1,0 +1,34 @@
+<script>
+  registerPage('inventory', function (main) {
+    main.innerHTML =
+      '<div class="eyebrow">Operations</div>' +
+      '<div class="page-title">Inventory</div>' +
+      '<div class="page-subtitle">Stock is tracked in pieces internally; cases shown for readability (Case_Pack per product).</div>' +
+      '<div class="card"><div class="section-title">Stock Balance <span class="count" id="stock-count"></span></div><div id="stock-table"></div></div>';
+
+    Promise.all([call('api_getWarehouseStock', null), getProductsCached()]).then(function (results) {
+      const balances = results[0], products = results[1];
+      const productMap = {};
+      products.forEach(function (p) { productMap[p.SKU_ID] = p; });
+
+      document.getElementById('stock-count').textContent = balances.length + ' rows';
+      document.getElementById('stock-table').innerHTML = balances.length ?
+        '<table><thead><tr><th>Warehouse</th><th>Product</th><th>Saleable</th><th>Vehicle-Alloc.</th><th>Damaged</th><th>Total</th></tr></thead><tbody>' +
+        balances.map(function (b) {
+          const p = productMap[b.SKU_ID];
+          const casePack = p ? Number(p.Case_Pack) : 1;
+          const cases = Math.floor(Number(b.Saleable_Pieces) / casePack);
+          const pieces = Number(b.Saleable_Pieces) % casePack;
+          const lowCls = Number(b.Saleable_Pieces) <= 0 ? 'negative' : (Number(b.Saleable_Pieces) < casePack * 5 ? 'low' : 'ok');
+          return '<tr><td>' + escapeHtml(b.Warehouse_ID) + '</td><td>' + escapeHtml(b.Product_Name) + '</td>' +
+            '<td><span class="badge ' + lowCls + '">' + cases + ' cs ' + pieces + ' pc</span></td>' +
+            '<td class="num">' + fmtNumber(b.Vehicle_Allocated_Pieces) + '</td>' +
+            '<td class="num muted">' + fmtNumber(b.Damaged_Pieces) + '</td>' +
+            '<td class="num">' + fmtNumber(b.Total_Pieces) + '</td></tr>';
+        }).join('') + '</tbody></table>'
+        : '<div class="empty-state">No stock movements recorded yet. Receive a Purchase Order to populate stock.</div>';
+    }).catch(function (err) {
+      document.getElementById('stock-table').innerHTML = '<div class="empty-state">Error: ' + escapeHtml(err.message || err) + '</div>';
+    });
+  });
+</script>

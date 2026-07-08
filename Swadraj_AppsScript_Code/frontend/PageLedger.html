@@ -1,0 +1,23 @@
+<script>
+  registerPage('ledger', function (main) {
+    main.innerHTML =
+      '<div class="eyebrow">Finance</div>' +
+      '<div class="page-title">Customer Ledger</div>' +
+      '<div class="page-subtitle">Running balance per outlet, built from every invoice and payment automatically.</div>' +
+      '<div class="card"><div class="section-title">Outstanding Summary <span class="count" id="out-count"></span></div><div id="out-table"></div></div>';
+
+    call('api_getOutstandingSummary').then(function (rows) {
+      document.getElementById('out-count').textContent = rows.length + ' outlets owing';
+      document.getElementById('out-table').innerHTML = rows.length ?
+        '<table><thead><tr><th>Outlet</th><th>Beat</th><th>Balance</th><th>Credit Limit</th><th></th></tr></thead><tbody>' +
+        rows.map(function (o) {
+          return '<tr><td>' + escapeHtml(o.Outlet_Name) + '</td><td class="muted">' + escapeHtml(o.Beat || '') + '</td>' +
+            '<td class="num">' + fmtCurrency(o.Balance) + '</td><td class="num">' + fmtCurrency(o.Credit_Limit) + '</td>' +
+            '<td>' + (o.OverLimit ? '<span class="badge negative">Over Limit</span>' : '<span class="badge ok">OK</span>') + '</td></tr>';
+        }).join('') + '</tbody></table>'
+        : '<div class="empty-state"><div class="icon">✓</div>No outstanding balances.</div>';
+    }).catch(function (err) {
+      document.getElementById('out-table').innerHTML = '<div class="empty-state">Error: ' + escapeHtml(err.message || err) + '</div>';
+    });
+  });
+</script>

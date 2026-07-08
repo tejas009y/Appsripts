@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <?!= include('Styles'); ?>
+</head>
+<body>
+  <div class="app-shell">
+    <div class="sidebar">
+      <div class="brand">
+        <div class="name">Swadraj Agencies</div>
+        <div class="tag">Distribution Platform</div>
+        <small class="sub">Pimpri-Chinchwad, Maharashtra</small>
+      </div>
+
+      <div class="nav-section-label">Overview</div>
+      <div class="nav-item active" data-page="dashboard"><span class="nav-icon">◆</span> Dashboard</div>
+
+      <div class="nav-section-label">Operations</div>
+      <div class="nav-item" data-page="billing"><span class="nav-icon">▤</span> Billing</div>
+      <div class="nav-item" data-page="inventory"><span class="nav-icon">▦</span> Inventory</div>
+      <div class="nav-item" data-page="vehicles"><span class="nav-icon">▶</span> Vehicles</div>
+      <div class="nav-item" data-page="purchase"><span class="nav-icon">▼</span> Purchase Orders</div>
+
+      <div class="nav-section-label">Finance</div>
+      <div class="nav-item" data-page="ledger"><span class="nav-icon">▥</span> Customer Ledger</div>
+      <div class="nav-item" data-page="payroll"><span class="nav-icon">▧</span> Payroll</div>
+
+      <div class="nav-section-label">Document Vault</div>
+      <div class="nav-item" data-page="documents"><span class="nav-icon">📄</span> Documents</div>
+    </div>
+    <div class="main" id="main"></div>
+  </div>
+
+  <?!= include('JsCore'); ?>
+  <?!= include('PageDashboard'); ?>
+  <?!= include('PageBilling'); ?>
+  <?!= include('PageInventory'); ?>
+  <?!= include('PageVehicles'); ?>
+  <?!= include('PagePurchase'); ?>
+  <?!= include('PageLedger'); ?>
+  <?!= include('PagePayroll'); ?>
+  <?!= include('PageDocuments'); ?>
+
+  <script>
+    document.querySelectorAll('.nav-item').forEach(function (item) {
+      item.addEventListener('click', function () {
+        document.querySelectorAll('.nav-item').forEach(function (n) { n.classList.remove('active'); });
+        item.classList.add('active');
+        navigateTo(item.getAttribute('data-page'));
+      });
+    });
+    navigateTo('dashboard');
+  </script>
+</body>
+</html>

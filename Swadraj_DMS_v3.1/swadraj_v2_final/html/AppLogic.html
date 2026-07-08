@@ -1,0 +1,1319 @@
+<script>
+'use strict';
+/* ═══════════════════════════════════════════════════════════════
+   Swadraj DMS — Frontend AppLogic v3.1
+   Pure vanilla JS. No external deps. Apps Script WebApp compatible.
+═══════════════════════════════════════════════════════════════ */
+
+/* ── Micro-utils ─────────────────────────────────────────────── */
+function el(id){ return document.getElementById(id); }
+function q(s,c){ return (c||document).querySelector(s); }
+function qa(s,c){ return Array.from((c||document).querySelectorAll(s)); }
+function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function dateStr(d){
+  if(!d) return '';
+  var dt = (d instanceof Date) ? d : new Date(d);
+  return isNaN(dt) ? '' : dt.toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'});
+}
+function todayISO(){ return new Date().toISOString().slice(0,10); }
+function inr(n){
+  n = parseFloat(n)||0;
+  var neg=n<0, abs=Math.abs(n).toFixed(2).split('.');
+  var r=abs[0], p=abs[1];
+  var last3=r.slice(-3), rest=r.slice(0,-3);
+  var f=(rest?rest.replace(/\B(?=(\d{2})+(?!\d))/g,',')+',':'')+last3;
+  return (neg?'-':'')+'₹'+f+'.'+p;
+}
+function r2(n){ return Math.round(parseFloat(n)*100)/100; }
+
+/* ── Toast ──────────────────────────────────────────────────── */
+var T = {
+  _show:function(msg,cls,dur){
+    var icon={ok:'✅',er:'❌',wn:'⚠️',if:'ℹ️'}[cls]||'ℹ️';
+    var t=document.createElement('div');
+    t.className='tst '+cls;
+    t.innerHTML='<span>'+icon+'</span><span>'+esc(msg)+'</span>';
+    el('tc').appendChild(t);
+    setTimeout(function(){
+      t.style.opacity='0'; t.style.transform='translateX(16px)'; t.style.transition='.25s';
+      setTimeout(function(){ t.remove(); },260);
+    }, dur||4000);
+  },
+  ok:function(m,d){ T._show(m,'ok',d); },
+  er:function(m,d){ T._show(m,'er',d||7000); },
+  wn:function(m,d){ T._show(m,'wn',d); },
+  if:function(m,d){ T._show(m,'if',d); }
+};
+
+/* ── Modal ──────────────────────────────────────────────────── */
+var M = {
+  open:function(html,size){
+    var ov=document.createElement('div');
+    ov.className='ov'; ov.id='modal-ov';
+    ov.innerHTML='<div class="md'+(size?' md-'+size:'')+'" role="dialog">'+html+'</div>';
+    ov.addEventListener('click',function(e){ if(e.target===ov) M.close(); });
+    el('modal-root').appendChild(ov);
+    document.addEventListener('keydown',M._esc);
+    var first=ov.querySelector('input,select,textarea,button');
+    if(first) setTimeout(function(){ first.focus(); },80);
+  },
+  close:function(){ var o=el('modal-ov'); if(o) o.remove(); document.removeEventListener('keydown',M._esc); },
+  _esc:function(e){ if(e.key==='Escape') M.close(); }
+};
+
+/* ── API bridge ─────────────────────────────────────────────── */
+var API = {
+  call:function(fn, args, onOk, onErr){
+    var run = google.script.run
+      .withSuccessHandler(function(res){
+        if(!res||!res.ok){ (onErr||function(e){T.er(e);})(res?res.error:'No response'); return; }
+        if(onOk) onOk(res.data);
+      })
+      .withFailureHandler(function(e){
+        (onErr||function(e){T.er(e.message||String(e));})(e.message||String(e));
+      });
+    run[fn].apply(run, args||[]);
+  }
+};
+
+/* ── State ──────────────────────────────────────────────────── */
+var State = { data:{}, get:function(k){return this.data[k];}, set:function(k,v){this.data[k]=v;} };
+
+/* ── Navigation ─────────────────────────────────────────────── */
+var Nav = {
+  titles:{
+    'dashboard':'📊 Dashboard','new-sale':'➕ New Sale Order',
+    'sales':'🧾 Sales Register','archive':'📦 Archive — May–Jun 2026',
+    'payments':'💰 Payments','stock':'📋 Stock Position',
+    'purchases':'🚚 Purchases','vehicle-ops':'🚛 Vehicle Operations',
+    'outlets':'🏪 Outlet Master','products':'📦 Product (SKU) Master',
+    'std-rates':'💲 Standard Rates','setup':'⚙️ Setup & Import'
+  },
+  go:function(page, params){
+    State.set('page',page); State.set('params',params||{});
+    // Sidebar highlight
+    qa('.sb-btn').forEach(function(b){ b.classList.remove('on'); });
+    var btn=q('.sb-btn[data-page="'+page+'"]');
+    if(btn) btn.classList.add('on');
+    el('topbar-title').textContent = Nav.titles[page]||page;
+    el('content').innerHTML='<div class="ld"><div class="spin"></div><div>Loading…</div></div>';
+    M.close();
+    switch(page){
+      case 'dashboard':   P.dashboard(); break;
+      case 'new-sale':    P.newSale(params); break;
+      case 'sales':       P.sales(); break;
+      case 'archive':     P.archive(); break;
+      case 'payments':    P.payments(); break;
+      case 'stock':       P.stock(); break;
+      case 'purchases':   P.purchases(); break;
+      case 'vehicle-ops': P.vehicleOps(); break;
+      case 'outlets':     P.outlets(); break;
+      case 'products':    P.products(); break;
+      case 'std-rates':   P.stdRates(); break;
+      case 'setup':       P.setup(); break;
+      default: el('content').innerHTML='<div class="ld">Page not found</div>';
+    }
+  }
+};
+
+/* ── Sidebar/topbar ─────────────────────────────────────────── */
+var S = {
+  toggleSidebar:function(){ el('sidebar').classList.toggle('open'); }
+};
+// Wire sidebar buttons
+document.addEventListener('DOMContentLoaded',function(){
+  qa('.sb-btn[data-page]').forEach(function(b){
+    b.addEventListener('click',function(){ Nav.go(b.dataset.page); });
+  });
+});
+
+/* ── Client-side fuzzy search (mirrors FuzzySearch.gs) ─────── */
+var FS = {
+  ABBR:{
+    'sm':['smoodh'],'af':['appy fizz'],'bf':['b fizz'],'ac':['appy classic'],
+    'bl':['bailey','bailley'],'bly':['bailey'],'fr':['frooti'],'fm':['frooti'],
+    'mt':['masti'],'ms':['masti'],'ox':['oxyterra'],'og':['oxygreth'],
+    'sy':['sahyadri'],'cs':['club soda'],'jm':['jeera masala'],
+    'ch':['chocolate','chocalate'],'choc':['chocolate'],
+    'hz':['hazelnut'],'car':['caramel','toffee'],'las':['lassi'],
+    'kbd':['kesar badam'],'bad':['badam'],'van':['vanilla'],
+    'tp':['tetra','carton pack'],'pet':['pet bottle'],'can':['can']
+  },
+  tokens:function(q){ return String(q||'').toLowerCase().replace(/[^a-z0-9\s]/g,' ').split(/\s+/).filter(Boolean); },
+  expand:function(tok){
+    var r=[tok];
+    if(this.ABBR[tok]) r=r.concat(this.ABBR[tok]);
+    var self=this;
+    Object.keys(this.ABBR).forEach(function(k){ if(k.indexOf(tok)===0&&tok.length>=2) r=r.concat(self.ABBR[k]); });
+    return r;
+  },
+  skuStr:function(s){ return [s.item_name,s.brand,s.category||'',s.packaging||'',String(s.mrp||''),String(s.volume_ml||''),s.sku_code||''].join(' ').toLowerCase(); },
+  skuScore:function(toks,s){
+    var str=this.skuStr(s), score=0, self=this;
+    toks.forEach(function(tok){
+      self.expand(tok).forEach(function(e){ if(str.indexOf(e)!==-1) score+=(e.length>3?3:e.length>2?2:1); });
+      var n=parseFloat(tok);
+      if(!isNaN(n)){
+        if(Math.abs(Number(s.mrp)-n)<0.01) score+=5;
+        else if(Math.abs(Number(s.volume_ml)-n)<1) score+=4;
+        else if(Math.abs(Number(s.case_pack)-n)<0.5) score+=3;
+      }
+    });
+    return score;
+  },
+  outletStr:function(o){ return [o.outlet_name||'',o.area||'',o.beat||'',o.outlet_type||'',String(o.outlet_id||'')].join(' ').toLowerCase(); },
+  outletScore:function(toks,o){
+    var str=this.outletStr(o), score=0, words=str.split(/\s+/);
+    toks.forEach(function(tok){
+      if(str.indexOf(tok)!==-1) score+=tok.length;
+      words.forEach(function(w){ if(w.indexOf(tok)===0) score+=3; if(tok===w) score+=2; });
+    });
+    return score;
+  },
+  searchSkus:function(query,skus,topN){
+    topN=topN||30;
+    if(!query) return skus.slice(0,topN);
+    var toks=this.tokens(query), self=this;
+    return skus.map(function(s){ return {s:s,sc:self.skuScore(toks,s)}; })
+      .filter(function(r){ return r.sc>0; })
+      .sort(function(a,b){ return b.sc-a.sc; })
+      .slice(0,topN).map(function(r){ return r.s; });
+  },
+  searchOutlets:function(query,outlets,topN){
+    topN=topN||20;
+    if(!query) return outlets.slice(0,topN);
+    var toks=this.tokens(query), self=this;
+    return outlets.map(function(o){ return {o:o,sc:self.outletScore(toks,o)}; })
+      .filter(function(r){ return r.sc>0; })
+      .sort(function(a,b){ return b.sc-a.sc; })
+      .slice(0,topN).map(function(r){ return r.o; });
+  }
+};
+
+/* ═══════════════════════════════════════════════════════════════
+   REUSABLE UI COMPONENTS
+═══════════════════════════════════════════════════════════════ */
+function kpiCard(cls,icon,label,val,sub){
+  return '<div class="kpi '+cls+'"><div class="kpi-ico">'+icon+'</div><div class="kpi-lbl">'+esc(label)+'</div><div class="kpi-val">'+esc(String(val))+'</div>'+(sub?'<div class="kpi-sub">'+esc(sub)+'</div>':'')+'</div>';
+}
+function badge(txt,cls){ return '<span class="bdg bdg-'+cls+'">'+esc(txt)+'</span>'; }
+function spinner(){ return '<div class="ld"><div class="spin"></div></div>'; }
+function emptyRow(msg,cols){ return '<tr><td colspan="'+cols+'" class="t-empty">'+esc(msg||'No data')+'</td></tr>'; }
+
+/* ── Smart outlet selector ──────────────────────────────────── */
+var OQ = { // OutletQuickSearch
+  _outlets:[], _onSelect:null,
+  init:function(inputId, hiddenId, infoId, onSelect){
+    this._onSelect=onSelect;
+    var input=el(inputId), hidden=el(hiddenId);
+    if(!input||!hidden) return;
+    var self=this;
+    // Create dropdown
+    var dd=document.createElement('div'); dd.className='ss-dd'; dd.id=inputId+'-dd'; dd.style.display='none';
+    input.parentNode.style.position='relative';
+    input.parentNode.appendChild(dd);
+
+    input.addEventListener('input',function(){
+      var q2=input.value.trim();
+      if(q2.length<2){ dd.style.display='none'; return; }
+      self._search(q2, inputId, hiddenId, infoId);
+    });
+    input.addEventListener('keydown',function(e){
+      if(e.key==='Escape'){ dd.style.display='none'; input.value=''; hidden.value=''; }
+    });
+    document.addEventListener('click',function(e){
+      if(!input.contains(e.target)&&!dd.contains(e.target)) dd.style.display='none';
+    });
+  },
+  _search:function(q2, inputId, hiddenId, infoId){
+    var cache=State.get('outlets_cache');
+    if(cache&&cache.length){
+      this._renderResults(FS.searchOutlets(q2,cache,15), inputId, hiddenId, infoId);
+      return;
+    }
+    // Fetch from backend then cache
+    var self=this;
+    API.call('api_getOutlets',[{}],function(rows){
+      State.set('outlets_cache', rows.filter(function(o){ return o.active!==false; }));
+      self._renderResults(FS.searchOutlets(q2,State.get('outlets_cache')||[],15), inputId, hiddenId, infoId);
+    });
+  },
+  _renderResults:function(results, inputId, hiddenId, infoId){
+    var dd=el(inputId+'-dd');
+    if(!dd) return;
+    if(!results.length){ dd.innerHTML='<div class="ss-empty">No outlets found — try fewer letters</div>'; dd.style.display='block'; return; }
+    var self=this;
+    dd.innerHTML=results.map(function(o){
+      return '<div class="ss-item" tabindex="0" data-id="'+esc(o.outlet_id)+'" data-name="'+esc(o.outlet_name)+'" data-beat="'+esc(o.beat||'')+'" data-type="'+esc(o.outlet_type||'')+'">' +
+        '<span class="ss-name">'+esc(o.outlet_name)+'</span>'+(o.beat||o.area?'<span class="ss-sub">'+esc([o.beat,o.area].filter(Boolean).join(' · '))+'</span>':'')+'</div>';
+    }).join('');
+    dd.style.display='block';
+    qa('.ss-item',dd).forEach(function(item){
+      item.addEventListener('click',function(){
+        el(inputId).value=item.dataset.name;
+        el(hiddenId).value=item.dataset.id;
+        dd.style.display='none';
+        if(infoId) el(infoId).innerHTML='<span class="txt-xs txt-2">'+esc(item.dataset.beat||'')+(item.dataset.type?' · '+item.dataset.type:'')+'</span>';
+        if(self._onSelect) self._onSelect(item.dataset.id, item.dataset.name);
+      });
+      item.addEventListener('keydown',function(e){ if(e.key==='Enter') item.click(); });
+    });
+  }
+};
+
+/* ═══════════════════════════════════════════════════════════════
+   PAGES
+═══════════════════════════════════════════════════════════════ */
+var P = {};
+
+/* ── DASHBOARD ─────────────────────────────────────────────── */
+P.dashboard = function(){
+  API.call('api_getDashboard',[],function(d){
+    var archBanner='';
+    if(d.archive&&d.archive.totalBills>0){
+      archBanner='<div class="arc-banner"><div class="arc-ico">📦</div><div><div class="arc-ttl">DayBook Archive — '+esc(d.archive.period)+'</div><div class="arc-sub">'+d.archive.totalBills+' bills • Total: '+inr(d.archive.totalSales)+' • GST: '+inr(d.archive.totalGst)+' &nbsp;<a href="#" onclick="Nav.go(\'archive\')" style="color:#FCD34D;text-decoration:underline">View Archive →</a></div></div></div>';
+    }
+    el('content').innerHTML=archBanner+
+      '<div class="kpi-grid">'+
+        kpiCard('brand','🧾','Today\'s Bills',d.todayBills,'')+
+        kpiCard('ok','💵','Today\'s Revenue',inr(d.todayTotal),'')+
+        kpiCard('warn','💰','Cash Collected',inr(d.todayCash),'')+
+        kpiCard('err','⚠️','Outstanding',inr(d.outstanding),'across all outlets')+
+        kpiCard('purple','🏪','Outlets',d.outletCount,'')+
+        kpiCard('info','📦','Active SKUs',d.skuCount,'')+
+      '</div>'+
+      '<div style="display:grid;grid-template-columns:1fr 320px;gap:18px;margin-bottom:20px">'+
+        '<div class="card"><div class="card-hdr"><div class="card-ttl">📈 Sales Trend — Last 30 Days</div></div>'+
+        '<div class="card-body" style="padding:12px"><canvas id="chartC" style="width:100%;height:160px"></canvas></div></div>'+
+        '<div class="card"><div class="card-hdr"><div class="card-ttl">🚛 Today by Vehicle</div></div>'+
+        '<div id="veh-sum">'+spinner()+'</div></div>'+
+      '</div>'+
+      '<div class="card"><div class="card-hdr"><div class="card-ttl">📋 Recent Bills</div>'+
+      '<button class="btn btn-sec btn-sm" onclick="Nav.go(\'sales\')">View All</button></div>'+
+      '<div class="tw" id="recent-tbl">'+spinner()+'</div></div>';
+
+    // Load chart
+    API.call('api_getSalesChart',[30],function(pts){ renderBarChart(pts); });
+    API.call('api_getVehicleToday',[],function(v){ renderVehicleSummary(v); });
+    API.call('api_getSales',[{limit:12}],function(s){ renderRecentBills(s); });
+  });
+};
+
+function renderBarChart(pts){
+  var c=el('chartC'); if(!c||!pts.length) return;
+  var ctx=c.getContext('2d');
+  var W=c.parentNode.offsetWidth-24||500, H=160;
+  c.width=W; c.height=H;
+  var max=Math.max.apply(null,pts.map(function(p){return p.total;}))||1;
+  var bW=Math.max(3,W/pts.length-1);
+  ctx.clearRect(0,0,W,H);
+  pts.forEach(function(p,i){
+    var bH=(p.total/max)*(H-28);
+    var x=i*(W/pts.length);
+    ctx.fillStyle='#E85D04'; ctx.globalAlpha=.85;
+    ctx.beginPath();
+    var y=H-28-bH;
+    ctx.roundRect ? ctx.roundRect(x+1,y,bW-2,bH,[3,3,0,0]) : ctx.rect(x+1,y,bW-2,bH);
+    ctx.fill();
+  });
+  ctx.globalAlpha=1; ctx.fillStyle='#94A3B8'; ctx.font='9px system-ui'; ctx.textAlign='center';
+  if(pts.length>1){
+    ctx.fillText(pts[0].date.slice(5),20,H-4);
+    ctx.fillText(pts[pts.length-1].date.slice(5),W-20,H-4);
+  }
+}
+
+function renderVehicleSummary(vehicles){
+  var c=el('veh-sum'); if(!c) return;
+  if(!vehicles||!vehicles.length){ c.innerHTML='<div class="t-empty">No vehicle data</div>'; return; }
+  c.innerHTML='<table><thead><tr><th>Vehicle</th><th class="r">Bills</th><th class="r">Revenue</th><th class="r">Cash</th></tr></thead><tbody>'+
+    vehicles.map(function(v){
+      return '<tr><td><strong>🚛 '+esc(v.vehicle)+'</strong></td><td class="r">'+v.billCount+'</td>'+
+        '<td class="r">'+inr(v.billTotal)+'</td><td class="r">'+inr(v.cashIn)+'</td></tr>';
+    }).join('')+'</tbody></table>';
+}
+
+function renderRecentBills(bills){
+  var c=el('recent-tbl'); if(!c) return;
+  if(!bills||!bills.length){ c.innerHTML='<div class="t-empty">No bills yet for this period</div>'; return; }
+  c.innerHTML='<table><thead><tr><th>Bill No</th><th>Date</th><th>Outlet</th><th>Vehicle</th>'+
+    '<th class="r">Total</th><th class="r">Balance</th><th>Mode</th></tr></thead><tbody>'+
+    bills.map(function(b){
+      var bal=Number(b.balance_due)||0;
+      return '<tr class="link" onclick="showBillDetail(\''+esc(b.bill_no)+'\')">'+
+        '<td class="mono">'+esc(b.bill_no)+'</td>'+
+        '<td>'+dateStr(b.bill_date)+'</td>'+
+        '<td><div class="fw7">'+esc(b.outlet_name||b.outlet_id)+'</div></td>'+
+        '<td>'+esc(b.vehicle||'—')+'</td>'+
+        '<td class="r fw7">'+inr(b.grand_total)+'</td>'+
+        '<td class="r">'+(bal>0?badge(inr(bal),'er'):badge('Paid','ok'))+'</td>'+
+        '<td>'+badge(b.payment_mode||'—','gy')+'</td></tr>';
+    }).join('')+'</tbody></table>';
+}
+
+/* ── NEW SALE ORDER ─────────────────────────────────────────── */
+P.newSale = function(params){
+  var vOpts=(['Rajgad','Sinhgad','Purandar','COUNTER'].map(function(v){ return '<option>'+v+'</option>'; })).join('');
+  var mOpts=(['CASH','ONLINE','UPI','CHEQUE','CREDIT','MIXED'].map(function(m){ return '<option>'+m+'</option>'; })).join('');
+
+  el('content').innerHTML=
+    '<div class="card"><div class="card-hdr">'+
+      '<div class="card-ttl">➕ New Sale Order <span class="bdg bdg-ok" style="margin-left:6px">Standard Rate (Incl GST)</span></div>'+
+    '</div><div class="card-body">'+
+
+    '<div class="fx" style="margin-bottom:16px">'+
+      '<div class="fg" style="grid-column:1/3">'+
+        '<label>Outlet * <span class="txt-xs txt-3">(type 2+ chars to search by name, beat or area)</span></label>'+
+        '<div class="ss-wrap">'+
+          '<input type="search" id="out-q" placeholder="e.g. Krishna, Tathawade, Akurdi…" autocomplete="off">'+
+        '</div>'+
+        '<input type="hidden" id="out-id">'+
+        '<div id="out-info" style="margin-top:3px"></div>'+
+      '</div>'+
+      '<div class="fg"><label>Bill Date *</label><input type="date" id="bill-dt" value="'+todayISO()+'"></div>'+
+      '<div class="fg"><label>Vehicle</label><select id="veh">'+vOpts+'</select></div>'+
+      '<div class="fg"><label>Payment Mode</label><select id="pay-mode">'+mOpts+'</select></div>'+
+      '<div class="fg"><label>Amount Received (₹)</label><input type="number" id="amt-recv" value="0" min="0" oninput="SaleForm.refreshTotals()"></div>'+
+      '<div class="fg"><label>Notes</label><input type="text" id="sale-notes" placeholder="Optional"></div>'+
+    '</div>'+
+
+    '<div id="ow-banner" style="display:none"></div>'+
+
+    '<div style="display:flex;align-items:center;justify-content:space-between;margin:16px 0 10px">'+
+      '<div class="fw7 txt-sm">📦 Products &amp; Quantities</div>'+
+      '<div style="display:flex;gap:8px">'+
+        '<div class="tb2-search" style="min-width:200px"><input type="search" id="sku-q" placeholder="Search: SM CH 10, Frooti 35…" disabled oninput="SaleForm.skuSearch(this.value)"></div>'+
+        '<button class="btn btn-sec btn-sm" id="add-btn" onclick="SaleForm.openPicker()" disabled>+ Add Product</button>'+
+      '</div>'+
+    '</div>'+
+
+    '<div style="overflow-x:auto"><table class="lt" id="lines-tbl">'+
+      '<thead><tr>'+
+        '<th style="min-width:190px">Product</th>'+
+        '<th style="width:70px">Qty<br>Cases</th>'+
+        '<th style="width:65px">Free<br>Cases</th>'+
+        '<th class="r" style="width:95px">Std Rate<br>Incl GST ₹</th>'+
+        '<th class="r" style="width:90px">Net Rate<br>Excl GST ₹</th>'+
+        '<th class="r" style="width:80px">Taxable ₹</th>'+
+        '<th class="r" style="width:55px">GST%</th>'+
+        '<th class="r" style="width:78px">CGST ₹</th>'+
+        '<th class="r" style="width:78px">SGST ₹</th>'+
+        '<th class="r" style="width:88px">Line Total ₹</th>'+
+        '<th style="width:30px"></th>'+
+      '</tr></thead>'+
+      '<tbody id="lines-body"><tr><td colspan="11" class="t-empty">Select an outlet to load standard rates</td></tr></tbody>'+
+    '</table></div>'+
+
+    '<div id="totals-panel" style="display:none"></div>'+
+
+    '<div style="display:flex;justify-content:flex-end;gap:10px;margin-top:18px">'+
+      '<button class="btn btn-sec" onclick="Nav.go(\'sales\')">Cancel</button>'+
+      '<button class="btn btn-pr btn-lg" id="post-btn" disabled onclick="SaleForm.post()">🧾 Post Bill</button>'+
+    '</div>'+
+    '</div></div>';
+
+  SaleForm.init(params);
+  OQ.init('out-q','out-id','out-info',function(id){ SaleForm.loadOutlet(id); });
+};
+
+/* ── Sale Form Controller ───────────────────────────────────── */
+var SaleForm = {
+  lines:[], skus:[], filteredSkus:[],
+
+  init:function(params){
+    this.lines=[]; this.skus=[]; this.filteredSkus=[];
+    if(params&&params.outletId){
+      API.call('api_getOutlet',[params.outletId],function(o){
+        if(el('out-q')) el('out-q').value=o.outlet_name;
+        if(el('out-id')) el('out-id').value=o.outlet_id;
+        SaleForm.loadOutlet(o.outlet_id);
+      });
+    }
+  },
+
+  loadOutlet:function(outletId){
+    el('sku-q').disabled=true; el('add-btn').disabled=true; el('post-btn').disabled=true;
+    API.call('api_lookupForNewBill',[outletId],function(d){
+      SaleForm.skus=d.skus;
+      SaleForm.filteredSkus=d.skus;
+      // Outstanding warning
+      var ow=el('ow-banner');
+      if(d.outstanding>0){
+        ow.innerHTML='<div class="ow-bar">⚠️ Outstanding balance: <span class="ow-amt">'+inr(d.outstanding)+'</span></div>';
+        ow.style.display='block';
+      } else { ow.style.display='none'; }
+      el('out-info').innerHTML='<span class="txt-xs txt-2">'+esc(d.outlet.beat||'')+(d.outlet.outlet_type?' · '+d.outlet.outlet_type:'')+'</span>';
+      el('sku-q').disabled=false; el('add-btn').disabled=false; el('post-btn').disabled=false;
+      SaleForm.renderLines();
+    },function(e){ T.er('Outlet load error: '+e); });
+  },
+
+  skuSearch:function(q){ SaleForm.filteredSkus=FS.searchSkus(q,SaleForm.skus,40); },
+
+  openPicker:function(){
+    var skus=SaleForm.filteredSkus.length?SaleForm.filteredSkus:SaleForm.skus;
+    M.open(
+      '<div class="md-hdr"><span class="md-ttl">Select Product</span><button class="md-x" onclick="M.close()">✕</button></div>'+
+      '<div class="md-body">'+
+        '<input type="search" class="sku-picker-q" placeholder="Type: SM CH 10, af 160, frooti 35…" oninput="SaleForm.filterPicker(this.value)" autofocus style="width:100%;margin-bottom:12px;padding:8px 10px;border:1.5px solid var(--brand);border-radius:7px;font-size:13px;outline:none">'+
+        '<div id="picker-list">'+SaleForm.buildPickerHtml(skus.slice(0,50))+'</div>'+
+      '</div>',
+    'sm');
+    setTimeout(function(){ var pi=q('.sku-picker-q'); if(pi) pi.focus(); },80);
+  },
+
+  filterPicker:function(q2){
+    var list=FS.searchSkus(q2,SaleForm.skus,50);
+    if(el('picker-list')) el('picker-list').innerHTML=SaleForm.buildPickerHtml(list);
+  },
+
+  buildPickerHtml:function(list){
+    if(!list.length) return '<div class="ss-empty">No products match. Try: "sm ch 10", "frooti 35", "af 160"</div>';
+    return '<table style="width:100%"><thead><tr><th>Product</th><th>Brand</th><th class="r">GST%</th>'+
+      '<th class="r">Std Rate (Incl) ₹</th><th></th></tr></thead><tbody>'+
+      list.map(function(s){
+        var rateCell=s.has_rate
+          ? '<strong style="color:var(--brand)">'+inr(s.std_rate_incl)+'</strong>'
+          : '<span class="bdg bdg-nr">No Rate</span>';
+        var disabled=s.has_rate?'':'disabled title="Set standard rate first"';
+        return '<tr><td><div class="fw7" style="font-size:12.5px">'+esc(s.item_name)+'</div>'+
+          '<div class="txt-xs txt-3">'+esc(s.sku_code)+'</div></td>'+
+          '<td>'+badge(s.brand,'gy')+'</td>'+
+          '<td class="r">'+badge(s.gst_percent+'%',Number(s.gst_percent)>=40?'er':'gy')+'</td>'+
+          '<td class="r">'+rateCell+'</td>'+
+          '<td><button class="btn btn-pr btn-sm" '+disabled+' onclick="SaleForm.addLine(\''+esc(s.sku_code)+'\');M.close()">Add</button></td></tr>';
+      }).join('')+'</tbody></table>';
+  },
+
+  addLine:function(skuCode){
+    if(SaleForm.lines.some(function(l){return l.skuCode===skuCode;})){
+      T.if('Already in list — edit quantity below.'); return;
+    }
+    var s=SaleForm.skus.find(function(s){return s.sku_code===skuCode;});
+    if(!s) return;
+    var line={
+      skuCode:s.sku_code, itemName:s.item_name, brand:s.brand,
+      gstPct:Number(s.gst_percent), stdRateIncl:Number(s.std_rate_incl)||0,
+      qtyCases:1, freeCases:0,
+      netRate:0, taxable:0, cgst:0, sgst:0, gstTotal:0, lineTotal:0,
+      freeTaxable:0, freeCgst:0, freeSgst:0
+    };
+    SaleForm.lines.push(line);
+    SaleForm.computeLine(SaleForm.lines.length-1);
+    SaleForm.renderLines();
+  },
+
+  computeLine:function(i){
+    var l=SaleForm.lines[i];
+    if(!l.stdRateIncl) return;
+    var div=1+l.gstPct/100, half=l.gstPct/2;
+    l.netRate   = r2(l.stdRateIncl/div);
+    l.taxable   = r2(l.qtyCases*l.netRate);
+    l.cgst      = r2(l.taxable*half/100);
+    l.sgst      = l.cgst;
+    l.gstTotal  = r2(l.cgst+l.sgst);
+    l.lineTotal = r2(l.taxable+l.gstTotal);
+    if(l.freeCases>0){
+      l.freeTaxable=r2(l.freeCases*l.netRate);
+      l.freeCgst=r2(l.freeTaxable*half/100); l.freeSgst=l.freeCgst;
+    } else { l.freeTaxable=0; l.freeCgst=0; l.freeSgst=0; }
+  },
+
+  renderLines:function(){
+    var b=el('lines-body'); if(!b) return;
+    if(!SaleForm.lines.length){
+      b.innerHTML='<tr><td colspan="11" class="t-empty">No products — click "+ Add Product"</td></tr>';
+      el('totals-panel').style.display='none'; return;
+    }
+    b.innerHTML=SaleForm.lines.map(function(l,i){
+      var fc=l.freeCases>0;
+      return '<tr'+(fc?' class="free-row"':'')+'><td>'+
+          '<div class="fw7" style="font-size:12px">'+esc(l.itemName)+'</div>'+
+          '<div class="txt-xs txt-3">'+esc(l.skuCode)+'&nbsp;'+badge(l.gstPct+'%',l.gstPct>=40?'er':'gy')+'</div>'+
+        '</td>'+
+        '<td><input class="r" type="number" min="0" value="'+l.qtyCases+'" onchange="SaleForm.upd('+i+',\'q\',this.value)"></td>'+
+        '<td><input class="r" type="number" min="0" value="'+l.freeCases+'" onchange="SaleForm.upd('+i+',\'f\',this.value)"></td>'+
+        '<td><input class="r" type="number" min="0" step="0.01" value="'+l.stdRateIncl.toFixed(2)+'" onchange="SaleForm.upd('+i+',\'r\',this.value)"></td>'+
+        '<td><input class="ro" readonly value="'+l.netRate.toFixed(2)+'"></td>'+
+        '<td class="r">'+inr(l.taxable)+'</td>'+
+        '<td class="r">'+l.gstPct+'%</td>'+
+        '<td class="r">'+inr(l.cgst)+'</td>'+
+        '<td class="r">'+inr(l.sgst)+'</td>'+
+        '<td class="r fw7">'+inr(l.lineTotal)+(fc?'<div class="txt-xs" style="color:var(--warn)">+Free GST: '+inr(l.freeCgst+l.freeSgst)+'</div>':'')+'</td>'+
+        '<td><button class="btn-ic" onclick="SaleForm.removeLine('+i+')" style="color:var(--err)">✕</button></td>'+
+      '</tr>';
+    }).join('');
+    SaleForm.refreshTotals();
+  },
+
+  upd:function(i,type,val){
+    if(type==='q') SaleForm.lines[i].qtyCases=Math.max(0,Number(val)||0);
+    else if(type==='f') SaleForm.lines[i].freeCases=Math.max(0,Number(val)||0);
+    else if(type==='r') SaleForm.lines[i].stdRateIncl=Math.max(0,Number(val)||0);
+    SaleForm.computeLine(i);
+    SaleForm.renderLines();
+  },
+  removeLine:function(i){ SaleForm.lines.splice(i,1); SaleForm.renderLines(); },
+
+  refreshTotals:function(){
+    if(!SaleForm.lines.length){ el('totals-panel').style.display='none'; return; }
+    var tax=0,g5=0,g12=0,g40=0,gTot=0,fTax=0,fGst=0;
+    SaleForm.lines.forEach(function(l){
+      tax+=l.taxable; gTot+=l.gstTotal; fTax+=l.freeTaxable; fGst+=(l.freeCgst+l.freeSgst);
+      if(l.gstPct===5) g5+=l.gstTotal; else if(l.gstPct===12) g12+=l.gstTotal; else if(l.gstPct===40) g40+=l.gstTotal;
+    });
+    var raw=r2(tax+gTot), rounded=Math.round(raw), ro=r2(rounded-raw);
+    var recv=Number((el('amt-recv')||{}).value||0);
+    var bal=r2(rounded-recv);
+    var hasFree=SaleForm.lines.some(function(l){return l.freeCases>0;});
+    var freeBlock=hasFree?'<div class="tp-free">📋 Free Items GST (scheme, per GST Rule 28) — Taxable: '+inr(fTax)+' → CGST+SGST: <strong>'+inr(fGst)+'</strong></div>':'';
+
+    el('totals-panel').style.display='block';
+    el('totals-panel').innerHTML='<div class="tp">'+
+      '<div class="tp-row sep"><span class="tp-lbl">Taxable Amount</span><span>'+inr(tax)+'</span></div>'+
+      (g5?'<div class="tp-row"><span class="tp-lbl">GST @5% (CGST 2.5% + SGST 2.5%)</span><span>'+inr(g5)+'</span></div>':'')+
+      (g12?'<div class="tp-row"><span class="tp-lbl">GST @12% (CGST 6% + SGST 6%)</span><span>'+inr(g12)+'</span></div>':'')+
+      (g40?'<div class="tp-row"><span class="tp-lbl">GST @40% (CGST 20% + SGST 20%)</span><span>'+inr(g40)+'</span></div>':'')+
+      (ro?'<div class="tp-row"><span class="tp-lbl">Round Off</span><span>'+inr(ro)+'</span></div>':'')+
+      freeBlock+
+      '<div class="tp-row grand"><span>Grand Total</span><span>'+inr(rounded)+'</span></div>'+
+      '<div class="tp-row sep"><span class="tp-lbl">Amount Received</span><span>'+inr(recv)+'</span></div>'+
+      '<div class="tp-row"><span class="tp-lbl">Balance Due</span><span class="'+(bal>0?'tp-bal-er':'tp-bal-ok')+' fw8">'+inr(bal)+'</span></div>'+
+    '</div>';
+  },
+
+  post:function(){
+    var outletId=el('out-id').value;
+    if(!outletId){ T.er('Select an outlet first'); return; }
+    if(!SaleForm.lines.length){ T.er('Add at least one product'); return; }
+    if(SaleForm.lines.some(function(l){return l.qtyCases<1;})){ T.er('All quantities must be ≥ 1'); return; }
+    var btn=el('post-btn'); btn.disabled=true; btn.textContent='⏳ Posting…';
+    var input={
+      outletId:outletId, vehicle:el('veh').value,
+      billDate:el('bill-dt').value, paymentMode:el('pay-mode').value,
+      amountReceived:Number(el('amt-recv').value||0),
+      notes:el('sale-notes').value,
+      lines:SaleForm.lines.map(function(l){
+        return {skuCode:l.skuCode,qtyCases:l.qtyCases,freeCases:l.freeCases,stdRateInclOverride:l.stdRateIncl};
+      })
+    };
+    API.call('api_createSale',[input],function(res){
+      T.ok('Bill '+res.billNo+' posted — '+inr(res.totals.grandTotal),6000);
+      showBillDetail(res.billNo);
+    },function(e){ btn.disabled=false; btn.textContent='🧾 Post Bill'; T.er(e); });
+  }
+};
+</script>
+<script>
+'use strict';
+/* ═══════════════════════════════════════════════════════════════
+   PAGES continued — Bill Detail · Sales Register · Archive
+═══════════════════════════════════════════════════════════════ */
+
+/* ── Bill Detail Modal (shared: dashboard, sales register) ─── */
+function showBillDetail(billNo){
+  M.open(
+    '<div class="md-hdr"><span class="md-ttl">🧾 '+esc(billNo)+'</span><button class="md-x" onclick="M.close()">✕</button></div>'+
+    '<div class="md-body">'+spinner()+'</div>'+
+    '<div class="md-foot no-print"><button class="btn btn-sec" onclick="M.close()">Close</button>'+
+    '<button class="btn btn-pr" onclick="window.print()">🖨 Print</button></div>',
+  'lg');
+  API.call('api_getSaleDetail',[billNo],function(d){
+    var body=q('.md-body'); if(body) body.innerHTML=buildReceiptHtml(d);
+  },function(e){ var body=q('.md-body'); if(body) body.innerHTML='<div class="t-empty">'+esc(e)+'</div>'; });
+}
+
+function buildReceiptHtml(d){
+  var s=d.sale, o=d.outlet||{};
+  var hasFree=d.items.some(function(i){return Number(i.free_cases)>0;});
+  var g5=0,g12=0,g40=0,fTax=0,fGst=0;
+  d.items.forEach(function(i){
+    var gp=Number(i.gst_pct);
+    if(gp===5) g5+=Number(i.line_gst_total||0);
+    else if(gp===12) g12+=Number(i.line_gst_total||0);
+    else if(gp===40) g40+=Number(i.line_gst_total||0);
+    fTax+=Number(i.free_gst_taxable||0);
+    fGst+=Number(i.free_cgst_amount||0)+Number(i.free_sgst_amount||0);
+  });
+  var rows=d.items.map(function(i){
+    var freeRow=(Number(i.free_cases)>0)?
+      '<tr class="free-row"><td colspan="2" style="padding-left:18px;font-size:11px;color:var(--warn)">↳ Free (Scheme) <span class="free-tag">'+i.free_cases+' cs</span></td>'+
+      '<td class="r" colspan="2" style="font-size:11px;color:var(--warn)">GST: '+inr(Number(i.free_cgst_amount)+Number(i.free_sgst_amount))+'</td>'+
+      '<td class="r" style="font-size:11px;color:var(--warn)">₹0.00</td></tr>':'';
+    return '<tr><td><div class="fw7" style="font-size:12.5px">'+esc(i.item_name)+'</div>'+
+      '<div class="txt-xs txt-3">'+esc(i.sku_code)+'</div></td>'+
+      '<td class="r">'+i.qty_cases+'</td>'+
+      '<td class="r">'+inr(i.net_rate)+'</td>'+
+      '<td class="r">'+badge(i.cgst_pct+'%+'+i.sgst_pct+'%',Number(i.gst_pct)>=40?'er':'gy')+
+      '<div class="txt-xs">'+inr(i.cgst_amount)+' + '+inr(i.sgst_amount)+'</div></td>'+
+      '<td class="r fw7">'+inr(i.line_total)+'</td></tr>'+freeRow;
+  }).join('');
+
+  return '<div class="inv-hdr">'+
+    '<div><div class="inv-co">'+esc(o.outlet_name||s.outlet_name)+'</div>'+
+    '<div class="inv-addr">'+esc(o.beat||'')+' '+esc(o.city||'Pimpri-Chinchwad')+'</div></div>'+
+    '<div style="text-align:right"><div class="inv-no">'+esc(s.bill_no)+'</div>'+
+    '<div class="inv-dt">'+dateStr(s.bill_date)+'</div>'+
+    (s.vehicle?'<div style="margin-top:4px">'+badge('🚛 '+s.vehicle,'pr')+'</div>':'')+
+    '</div></div>'+
+    '<table class="lt"><thead><tr><th>Product</th><th class="r">Cases</th><th class="r">Net Rate ₹</th>'+
+    '<th class="r">CGST/SGST</th><th class="r">Line Total ₹</th></tr></thead><tbody>'+rows+'</tbody></table>'+
+    '<div class="inv-tot">'+
+      invRow('Taxable Amount',inr(s.taxable_amount))+
+      (g5?invRow('GST @5% (CGST 2.5%+SGST 2.5%)',inr(s.gst_5_amount)):'')+
+      (g12?invRow('GST @12% (CGST 6%+SGST 6%)',inr(s.gst_12_amount)):'')+
+      (g40?invRow('GST @40% (CGST 20%+SGST 20%)',inr(s.gst_40_amount)):'')+
+      (Number(s.round_off)?invRow('Round Off',inr(s.round_off)):'')+
+      (hasFree?'<div class="inv-r free">📋 Free Item GST (scheme goods): Taxable '+inr(fTax)+' → <strong>'+inr(fGst)+'</strong></div>':'')+
+      '<div class="inv-r grand"><span>Grand Total</span><strong>'+inr(s.grand_total)+'</strong></div>'+
+      invRow('Amount Received',inr(s.amount_received))+
+      '<div class="inv-r sep"><span class="txt-er">Balance Due</span><strong class="txt-er">'+inr(s.balance_due)+'</strong></div>'+
+    '</div>'+
+    (d.payments&&d.payments.length?'<div style="margin-top:14px"><div class="fw7 txt-sm" style="margin-bottom:8px">Payment History</div>'+
+     '<table><thead><tr><th>Date</th><th>Amount</th><th>Mode</th><th>Ref</th></tr></thead><tbody>'+
+     d.payments.map(function(p){return '<tr><td>'+dateStr(p.payment_date)+'</td><td>'+inr(p.amount)+'</td><td>'+esc(p.mode)+'</td><td>'+esc(p.reference||'—')+'</td></tr>';}).join('')+
+     '</tbody></table></div>':'');
+}
+function invRow(label,val){ return '<div class="inv-r"><span class="txt-2">'+esc(label)+'</span><span>'+val+'</span></div>'; }
+
+/* ── SALES REGISTER ─────────────────────────────────────────── */
+P.sales = function(){
+  var vOpts='<option value="">All Vehicles</option>'+['Rajgad','Sinhgad','Purandar','COUNTER'].map(function(v){return '<option>'+v+'</option>';}).join('');
+  el('content').innerHTML=
+    '<div class="card"><div class="card-hdr"><div class="card-ttl">🧾 Sales Register — Jul 2026 onwards</div>'+
+    '<button class="btn btn-pr btn-sm" onclick="Nav.go(\'new-sale\')">+ New Sale</button></div>'+
+    '<div class="card-body" style="padding-bottom:0">'+
+      '<div class="tb2">'+
+        '<div class="tb2-search"><input type="search" id="sr-q" placeholder="Bill no, outlet…" oninput="SR.load()"></div>'+
+        '<select id="sr-veh" onchange="SR.load()">'+vOpts+'</select>'+
+        '<input type="date" id="sr-from" onchange="SR.load()"><input type="date" id="sr-to" onchange="SR.load()">'+
+        '<button class="btn btn-sec btn-sm" onclick="SR.reset()">Reset</button>'+
+      '</div>'+
+    '</div>'+
+    '<div id="sr-kpis" style="display:grid;grid-template-columns:repeat(4,1fr)"></div>'+
+    '<div class="tw" id="sr-tbl">'+spinner()+'</div></div>';
+  SR.load();
+};
+var SR={
+  reset:function(){ ['sr-q','sr-veh','sr-from','sr-to'].forEach(function(id){ if(el(id)) el(id).value=''; }); SR.load(); },
+  load:function(){
+    var f={search:(el('sr-q')||{}).value||'',vehicle:(el('sr-veh')||{}).value||'',
+           from:(el('sr-from')||{}).value||'',to:(el('sr-to')||{}).value||'',limit:400};
+    API.call('api_getSales',[f],function(rows){ SR.render(rows); });
+  },
+  render:function(rows){
+    var tot=0,rec=0,bal=0;
+    rows.forEach(function(s){ tot+=Number(s.grand_total||0); rec+=Number(s.amount_received||0); bal+=Number(s.balance_due||0); });
+    if(el('sr-kpis')) el('sr-kpis').innerHTML=
+      srKpi('Bills',rows.length)+srKpi('Total',inr(tot))+srKpi('Collected',inr(rec))+srKpi('Outstanding',inr(bal),true);
+    var c=el('sr-tbl'); if(!c) return;
+    if(!rows.length){ c.innerHTML='<div class="t-empty">No bills found</div>'; return; }
+    c.innerHTML='<table><thead><tr><th>Bill No</th><th>Date</th><th>Outlet</th><th>Vehicle</th>'+
+      '<th class="r">Taxable</th><th class="r">GST</th><th class="r">Total</th><th class="r">Received</th>'+
+      '<th class="r">Balance</th><th>Mode</th></tr></thead><tbody>'+
+      rows.map(function(s){
+        var b=Number(s.balance_due)||0;
+        return '<tr class="link" onclick="showBillDetail(\''+esc(s.bill_no)+'\')">'+
+          '<td class="mono">'+esc(s.bill_no)+'</td><td>'+dateStr(s.bill_date)+'</td>'+
+          '<td>'+esc(s.outlet_name||s.outlet_id)+'</td><td>'+esc(s.vehicle||'—')+'</td>'+
+          '<td class="r">'+inr(s.taxable_amount)+'</td><td class="r">'+inr(s.total_gst_amount)+'</td>'+
+          '<td class="r fw7">'+inr(s.grand_total)+'</td><td class="r">'+inr(s.amount_received)+'</td>'+
+          '<td class="r">'+(b>0?badge(inr(b),'er'):badge('Paid','ok'))+'</td>'+
+          '<td>'+badge(s.payment_mode||'—','gy')+'</td></tr>';
+      }).join('')+'</tbody></table>';
+  }
+};
+function srKpi(label,val,danger){
+  return '<div style="padding:12px 16px;border-right:1px solid var(--border);border-bottom:1px solid var(--border)">'+
+    '<div class="txt-xs txt-3 fw7" style="text-transform:uppercase">'+esc(label)+'</div>'+
+    '<div style="font-size:15px" class="fw8 '+(danger?'txt-er':'')+'">'+esc(String(val))+'</div></div>';
+}
+
+/* ── ARCHIVE ────────────────────────────────────────────────── */
+P.archive = function(){
+  el('content').innerHTML=
+    '<div class="arc-banner"><div class="arc-ico">📦</div><div><div class="arc-ttl">DayBook Archive — May–Jun 2026</div>'+
+    '<div class="arc-sub">Imported from Tally. Read-only. Original bill numbers (SA/26-27/XXXX) preserved.</div></div>'+
+    '<span class="bdg bdg-arc" style="margin-left:auto">READ ONLY</span></div>'+
+    '<div id="arch-kpi" style="margin-bottom:18px">'+spinner()+'</div>'+
+    '<div class="card"><div class="card-hdr"><div class="card-ttl">📋 Archive Bills</div>'+
+    '<button class="btn btn-sec btn-sm" onclick="ARC.reimport()">📥 Re-Import DayBook</button></div>'+
+    '<div class="card-body" style="padding-bottom:0"><div class="tb2">'+
+    '<div class="tb2-search"><input type="search" id="arc-q" placeholder="Customer, bill no…" oninput="ARC.load()"></div>'+
+    '<input type="date" id="arc-from" value="2026-05-01" onchange="ARC.load()">'+
+    '<input type="date" id="arc-to" value="2026-06-30" onchange="ARC.load()"></div></div>'+
+    '<div class="tw" id="arc-tbl">'+spinner()+'</div></div>';
+
+  API.call('api_getArchiveSummary',[],function(s){
+    if(!el('arch-kpi')) return;
+    el('arch-kpi').innerHTML='<div class="kpi-grid">'+
+      kpiCard('brand','🧾','Archive Bills',s.totalBills,'')+
+      kpiCard('ok','💵','Total Sales',inr(s.totalSales),'')+
+      kpiCard('warn','🏛️','GST Collected',inr(s.totalGst),'')+
+    '</div>';
+    ARC.load();
+  },function(){ el('arch-kpi').innerHTML='<div class="txt-3 txt-sm">No archive data yet — click "Re-Import DayBook".</div>'; ARC.load(); });
+};
+var ARC={
+  load:function(){
+    var f={search:(el('arc-q')||{}).value||'',from:(el('arc-from')||{}).value||'2026-05-01',to:(el('arc-to')||{}).value||'2026-06-30',limit:400};
+    API.call('api_getArchiveSales',[f],function(rows){ ARC.render(rows); });
+  },
+  render:function(rows){
+    var c=el('arc-tbl'); if(!c) return;
+    if(!rows.length){ c.innerHTML='<div class="t-empty">No archive bills — import from Tally DayBook first</div>'; return; }
+    c.innerHTML='<table><thead><tr><th>Bill No (Tally)</th><th>Date</th><th>Customer</th><th>Outlet</th>'+
+      '<th class="r">Net</th><th class="r">GST</th><th class="r">Total</th></tr></thead><tbody>'+
+      rows.map(function(r){
+        return '<tr class="link" onclick="ARC.detail(\''+esc(r.bill_no)+'\')">'+
+          '<td class="mono">'+esc(r.bill_no)+'</td><td>'+dateStr(r.bill_date)+'</td>'+
+          '<td>'+esc(r.customer_name)+'</td>'+
+          '<td>'+(r.outlet_id?badge(r.outlet_id,'ok'):badge('Unmatched','gy'))+'</td>'+
+          '<td class="r">'+inr(r.total_net)+'</td><td class="r">'+inr(r.total_gst)+'</td>'+
+          '<td class="r fw7">'+inr(r.grand_total)+'</td></tr>';
+      }).join('')+'</tbody></table>';
+  },
+  detail:function(billNo){
+    M.open('<div class="md-hdr"><span class="md-ttl">📦 '+esc(billNo)+'</span>'+
+      '<span class="bdg bdg-arc" style="margin-left:8px">READ ONLY</span>'+
+      '<button class="md-x" onclick="M.close()">✕</button></div>'+
+      '<div class="md-body">'+spinner()+'</div>'+
+      '<div class="md-foot"><button class="btn btn-sec" onclick="M.close()">Close</button></div>','lg');
+    API.call('api_getArchiveDetail',[billNo],function(d){
+      var s=d.sale;
+      var body=q('.md-body'); if(!body) return;
+      body.innerHTML='<div class="grid2" style="margin-bottom:16px">'+
+        '<div><div class="inv-pl">Customer</div><div class="inv-pv">'+esc(s.customer_name)+'</div>'+
+        (s.outlet_id?'<div class="txt-xs txt-2">Outlet: '+esc(s.outlet_id)+'</div>':'')+'</div>'+
+        '<div style="text-align:right"><div class="inv-no">'+esc(s.bill_no)+'</div><div class="inv-dt">'+dateStr(s.bill_date)+'</div></div></div>'+
+        '<table class="lt"><thead><tr><th>Product (DayBook)</th><th>SKU</th><th class="r">Qty</th>'+
+        '<th class="r">Net Rate</th><th class="r">GST%</th><th class="r">Net Amount</th></tr></thead><tbody>'+
+        d.items.map(function(i){
+          return '<tr><td><div class="fw7" style="font-size:12px">'+esc(i.daybook_name)+'</div>'+
+            (i.item_name?'<div class="txt-xs txt-3">'+esc(i.item_name)+'</div>':'')+'</td>'+
+            '<td class="mono txt-xs">'+(i.sku_code||'<span class="txt-wn">—</span>')+'</td>'+
+            '<td class="r">'+esc(i.qty_str||i.qty_cases)+'</td><td class="r">'+inr(i.net_rate)+'</td>'+
+            '<td class="r">'+(i.gst_pct?badge(i.gst_pct+'%',Number(i.gst_pct)>=40?'er':'gy'):'—')+'</td>'+
+            '<td class="r">'+inr(i.line_net)+'</td></tr>';
+        }).join('')+'</tbody></table>'+
+        '<div class="inv-tot" style="margin-top:12px">'+
+          invRow('Net Amount',inr(s.total_net))+
+          (s.gst_5_amount?invRow('GST @5%',inr(s.gst_5_amount)):'')+
+          (s.gst_12_amount?invRow('GST @12%',inr(s.gst_12_amount)):'')+
+          (s.gst_40_amount?invRow('GST @40%',inr(s.gst_40_amount)):'')+
+          '<div class="inv-r grand"><span>Grand Total</span><strong>'+inr(s.grand_total)+'</strong></div></div>';
+    });
+  },
+  reimport:function(){
+    if(!confirm('Import all rows from the "_DAYBOOK_RAW" sheet? Existing bills are skipped automatically.')) return;
+    T.if('Importing DayBook…');
+    API.call('api_importDaybookArchive',[],function(r){
+      T.ok('Imported '+r.inserted+' bills, '+r.items+' items. Skipped: '+r.skipped);
+      P.archive();
+    });
+  }
+};
+</script>
+<script>
+'use strict';
+/* ═══════════════════════════════════════════════════════════════
+   PAGES continued — Standard Rates · Outlets · Products · Stock
+═══════════════════════════════════════════════════════════════ */
+
+/* ── STANDARD RATES ─────────────────────────────────────────── */
+P.stdRates = function(){
+  el('content').innerHTML=
+    '<div class="card"><div class="card-hdr"><div class="card-ttl">💲 Standard Rates (Incl GST)</div>'+
+    '<button class="btn btn-pr btn-sm" onclick="SRT.showSet()">+ Set Rate</button></div>'+
+    '<div class="card-body" style="padding-bottom:0"><div class="tb2">'+
+    '<div class="tb2-search"><input type="search" id="srt-q" placeholder="Search: SM CH, Frooti…" oninput="SRT.load()"></div>'+
+    '<select id="srt-brand" onchange="SRT.load()"><option value="">All Brands</option></select></div></div>'+
+    '<div class="tw" id="srt-tbl">'+spinner()+'</div></div>';
+  API.call('api_getSkuBrands',[],function(brands){
+    if(el('srt-brand')) el('srt-brand').innerHTML+=brands.map(function(b){return '<option>'+esc(b)+'</option>';}).join('');
+  });
+  SRT.load();
+};
+var SRT={
+  _cache:[],
+  load:function(){
+    API.call('api_getStandardRates',[],function(rows){
+      SRT._cache=rows; SRT.filter();
+    });
+  },
+  filter:function(){
+    var q2=(el('srt-q')||{}).value||'', brand=(el('srt-brand')||{}).value||'';
+    var rows=SRT._cache;
+    if(q2) rows=FS.searchSkus(q2,rows,200);
+    if(brand) rows=rows.filter(function(r){return r.brand===brand;});
+    SRT.render(rows);
+  },
+  render:function(rows){
+    var c=el('srt-tbl'); if(!c) return;
+    if(!rows.length){ c.innerHTML='<div class="t-empty">No rates set. Use "+ Set Rate" or run Setup to seed from DayBook.</div>'; return; }
+    c.innerHTML='<table><thead><tr><th>SKU</th><th>Product</th><th>Brand</th>'+
+      '<th class="r">MRP</th><th class="r">GST%</th><th class="r" style="background:var(--brand);color:#fff">Std Rate Incl ₹</th>'+
+      '<th class="r">Net Rate ₹</th><th>Scope</th><th>Source</th><th></th></tr></thead><tbody>'+
+      rows.map(function(r){
+        return '<tr><td class="mono txt-xs">'+esc(r.sku_code)+'</td>'+
+          '<td><div class="fw7" style="font-size:12px">'+esc(r.item_name)+'</div>'+(r.daybook_name?'<div class="txt-xs txt-3">'+esc(r.daybook_name)+'</div>':'')+'</td>'+
+          '<td>'+badge(r.brand,'gy')+'</td><td class="r">'+inr(r.mrp)+'</td>'+
+          '<td class="r">'+badge(r.gst_pct+'%',Number(r.gst_pct)>=40?'er':'gy')+'</td>'+
+          '<td class="r" style="background:var(--brand-lt)"><strong style="color:var(--brand);font-size:13px">'+inr(r.std_rate_incl)+'</strong></td>'+
+          '<td class="r txt-2">'+inr(r.std_rate_net)+'</td>'+
+          '<td>'+(r.outlet_id==='DEFAULT'?badge('All Outlets','gy'):badge(r.outlet_id,'pp'))+'</td>'+
+          '<td>'+badge(r.source,r.source==='DAYBOOK'?'wn':'ok')+'</td>'+
+          '<td><button class="btn btn-gh btn-sm" onclick="SRT.showSet(\''+esc(r.sku_code)+'\',\''+esc(r.outlet_id)+'\','+Number(r.std_rate_incl)+')">Edit</button></td></tr>';
+      }).join('')+'</tbody></table>';
+  },
+  showSet:function(sku,outlet,cur){
+    M.open('<div class="md-hdr"><span class="md-ttl">Set Standard Rate</span><button class="md-x" onclick="M.close()">✕</button></div>'+
+      '<div class="md-body"><div class="fx">'+
+      '<div class="fg fc"><label>SKU Code *</label><input type="text" id="srtSku" value="'+(sku?esc(sku):'')+'" placeholder="e.g. BW-PT-1000-12"></div>'+
+      '<div class="fg fc"><label>Outlet ID (blank = all outlets)</label><input type="text" id="srtOutlet" value="'+(outlet&&outlet!=='DEFAULT'?esc(outlet):'')+'" placeholder="DEFAULT"></div>'+
+      '<div class="fg fc"><label>Standard Rate INCL GST (₹ / case) *</label>'+
+      '<div class="ig"><input type="number" id="srtRate" value="'+(cur||'')+'" min="0" step="0.01"><span class="ig-add">₹/case</span></div>'+
+      '<div class="hint">Net rate and GST split computed automatically from SKU\'s GST%.</div></div>'+
+      '</div></div><div class="md-foot"><button class="btn btn-sec" onclick="M.close()">Cancel</button>'+
+      '<button class="btn btn-pr" onclick="SRT.save()">Save Rate</button></div>','sm');
+  },
+  save:function(){
+    var sku=(el('srtSku')||{}).value, outlet=(el('srtOutlet')||{}).value||'DEFAULT', rate=Number((el('srtRate')||{}).value||0);
+    if(!sku){ T.er('SKU code required'); return; }
+    if(!rate){ T.er('Rate must be > 0'); return; }
+    API.call('api_setStandardRate',[sku,rate,outlet],function(){
+      T.ok('Rate saved: '+inr(rate)+'/case'); M.close(); SRT.load();
+    });
+  }
+};
+
+/* ── OUTLETS ────────────────────────────────────────────────── */
+P.outlets = function(){
+  el('content').innerHTML=
+    '<div class="card"><div class="card-hdr"><div class="card-ttl">🏪 Outlet Master</div></div>'+
+    '<div class="card-body" style="padding-bottom:0"><div class="tb2">'+
+    '<div class="tb2-search"><input type="search" id="outp-q" placeholder="Name, beat, area, mobile…" oninput="OUTP.load()"></div>'+
+    '<select id="outp-beat" onchange="OUTP.load()"><option value="">All Beats</option></select></div></div>'+
+    '<div class="tw" id="outp-tbl">'+spinner()+'</div></div>';
+  API.call('api_getBeats',[],function(beats){
+    if(el('outp-beat')) el('outp-beat').innerHTML+=beats.map(function(b){return '<option>'+esc(b)+'</option>';}).join('');
+  });
+  OUTP.load();
+};
+var OUTP={
+  load:function(){
+    var f={search:(el('outp-q')||{}).value,beat:(el('outp-beat')||{}).value,limit:200};
+    API.call('api_getOutlets',[f],function(rows){ OUTP.render(rows); });
+  },
+  render:function(rows){
+    var c=el('outp-tbl'); if(!c) return;
+    if(!rows.length){ c.innerHTML='<div class="t-empty">No outlets found</div>'; return; }
+    c.innerHTML='<table><thead><tr><th>ID</th><th>Outlet Name</th><th>Type</th><th>Beat</th>'+
+      '<th>Mobile</th><th>GSTN</th><th></th></tr></thead><tbody>'+
+      rows.map(function(o){
+        return '<tr><td class="mono txt-xs">'+esc(o.outlet_id)+'</td><td class="fw7">'+esc(o.outlet_name)+'</td>'+
+          '<td>'+esc(o.outlet_type||'—')+'</td><td>'+esc(o.beat||'—')+'</td>'+
+          '<td>'+esc(o.mobile||'—')+'</td><td class="txt-xs">'+esc(o.gstn||'—')+'</td>'+
+          '<td><button class="btn btn-gh btn-sm" onclick="Nav.go(\'new-sale\',{outletId:\''+esc(o.outlet_id)+'\'})">New Bill</button></td></tr>';
+      }).join('')+'</tbody></table>'+
+      (rows.length>=200?'<div style="padding:12px 16px" class="txt-xs txt-3">Showing first 200 — refine search to see more.</div>':'');
+  }
+};
+
+/* ── PRODUCTS ───────────────────────────────────────────────── */
+P.products = function(){
+  el('content').innerHTML=
+    '<div class="card"><div class="card-hdr"><div class="card-ttl">📦 Product (SKU) Master</div></div>'+
+    '<div class="card-body" style="padding-bottom:0"><div class="tb2">'+
+    '<div class="tb2-search"><input type="search" id="skup-q" placeholder="Search: SM CH 10, Frooti…" oninput="SKUP.load()"></div>'+
+    '<select id="skup-brand" onchange="SKUP.load()"><option value="">All Brands</option></select></div></div>'+
+    '<div class="tw" id="skup-tbl">'+spinner()+'</div></div>';
+  API.call('api_getSkuBrands',[],function(brands){
+    if(el('skup-brand')) el('skup-brand').innerHTML+=brands.map(function(b){return '<option>'+esc(b)+'</option>';}).join('');
+    SKUP.load();
+  });
+};
+var SKUP={
+  _cache:[],
+  load:function(){
+    API.call('api_getSkus',[{}],function(rows){
+      var rateMap={};
+      API.call('api_getStandardRates',[],function(rates){
+        rates.forEach(function(r){ if(r.outlet_id==='DEFAULT') rateMap[r.sku_code]=r; });
+        SKUP._cache=rows.map(function(s){
+          var r=rateMap[s.sku_code];
+          return Object.assign({},s,{std_rate_incl:r?Number(r.std_rate_incl):null,std_rate_net:r?Number(r.std_rate_net):null,has_rate:!!r});
+        });
+        SKUP.filter();
+      });
+    });
+  },
+  filter:function(){
+    var q2=(el('skup-q')||{}).value||'', brand=(el('skup-brand')||{}).value||'';
+    var rows=SKUP._cache;
+    if(q2) rows=FS.searchSkus(q2,rows,200);
+    if(brand) rows=rows.filter(function(s){return s.brand===brand;});
+    SKUP.render(rows);
+  },
+  render:function(rows){
+    var c=el('skup-tbl'); if(!c) return;
+    if(!rows.length){ c.innerHTML='<div class="t-empty">No SKUs found</div>'; return; }
+    c.innerHTML='<table><thead><tr><th>SKU Code</th><th>Product Name</th><th>Brand</th><th>Category</th>'+
+      '<th>Pack</th><th class="r">Vol(ml)</th><th class="r">Case</th><th class="r">MRP</th>'+
+      '<th class="r">GST%</th><th class="r">Std Rate Incl</th><th>HSN</th></tr></thead><tbody>'+
+      rows.map(function(s){
+        var rc=s.has_rate?'<strong style="color:var(--brand)">'+inr(s.std_rate_incl)+'</strong>':'<span class="bdg bdg-nr">Not set</span>';
+        return '<tr><td class="mono txt-xs">'+esc(s.sku_code)+'</td><td class="fw7">'+esc(s.item_name)+'</td>'+
+          '<td>'+badge(s.brand,'gy')+'</td><td class="txt-xs">'+esc(s.category||'—')+'</td>'+
+          '<td class="txt-xs">'+esc(s.packaging)+'</td><td class="r">'+s.volume_ml+'</td><td class="r">'+s.case_pack+'</td>'+
+          '<td class="r">'+inr(s.mrp)+'</td><td class="r">'+badge(s.gst_percent+'%',Number(s.gst_percent)>=40?'er':'gy')+'</td>'+
+          '<td class="r">'+rc+'</td><td class="mono txt-xs">'+esc(s.hsn_code)+'</td></tr>';
+      }).join('')+'</tbody></table>';
+  }
+};
+
+/* ── STOCK POSITION ─────────────────────────────────────────── */
+P.stock = function(){
+  var locs=['Godown A','Godown B','Rajgad','Sinhgad','Purandar'];
+  el('content').innerHTML=
+    '<div class="card"><div class="card-hdr"><div class="card-ttl">📋 Stock Position</div>'+
+    '<select id="stk-loc" onchange="STK.load()">'+locs.map(function(l){return '<option>'+l+'</option>';}).join('')+'</select></div>'+
+    '<div id="stk-tbl">'+spinner()+'</div></div>';
+  STK.load();
+};
+var STK={
+  load:function(){
+    var loc=(el('stk-loc')||{}).value||'Godown A';
+    API.call('api_getStockByLocation',[loc],function(rows){
+      var c=el('stk-tbl'); if(!c) return;
+      if(!rows.length){ c.innerHTML='<div class="t-empty">No stock recorded in '+esc(loc)+' yet</div>'; return; }
+      var totQty=rows.reduce(function(a,r){return a+r.qty_cases;},0);
+      c.innerHTML='<div style="padding:10px 18px;background:#F8FAFC;border-bottom:1px solid var(--border)" class="txt-sm txt-2">'+
+        rows.length+' SKUs • '+totQty+' cases in <strong>'+esc(loc)+'</strong></div>'+
+        '<div class="tw"><table><thead><tr><th>SKU</th><th>Product</th><th>Brand</th><th class="r">Cases</th><th class="r">MRP</th></tr></thead><tbody>'+
+        rows.sort(function(a,b){return a.brand.localeCompare(b.brand)||a.item_name.localeCompare(b.item_name);}).map(function(r){
+          var low=r.qty_cases<5;
+          return '<tr><td class="mono txt-xs">'+esc(r.sku_code)+'</td><td class="fw7">'+esc(r.item_name)+'</td>'+
+            '<td>'+badge(r.brand,'gy')+'</td>'+
+            '<td class="r"><strong style="font-size:14px;color:'+(low?'var(--err)':'var(--ok)')+'">'+r.qty_cases+'</strong>'+
+            (low?' '+badge('Low','er'):'')+'</td><td class="r">'+inr(r.mrp)+'</td></tr>';
+        }).join('')+'</tbody></table></div>';
+    });
+  }
+};
+
+/* ── PAYMENTS ───────────────────────────────────────────────── */
+P.payments = function(){
+  el('content').innerHTML=
+    '<div class="card"><div class="card-hdr"><div class="card-ttl">💰 Payments</div>'+
+    '<button class="btn btn-pr btn-sm" onclick="PAY.showForm()">+ Record Payment</button></div>'+
+    '<div class="tw" id="pay-tbl">'+spinner()+'</div></div>';
+  PAY.load();
+};
+var PAY={
+  load:function(){
+    API.call('api_getPayments',[null],function(rows){
+      var c=el('pay-tbl'); if(!c) return;
+      if(!rows.length){ c.innerHTML='<div class="t-empty">No payments recorded yet</div>'; return; }
+      c.innerHTML='<table><thead><tr><th>Date</th><th>Outlet</th><th>Bill No</th>'+
+        '<th class="r">Amount</th><th>Mode</th><th>Reference</th><th>By</th></tr></thead><tbody>'+
+        rows.slice(0,300).map(function(p){
+          return '<tr><td>'+dateStr(p.payment_date)+'</td><td>'+esc(p.outlet_name||p.outlet_id)+'</td>'+
+            '<td class="mono txt-xs">'+esc(p.bill_no||'—')+'</td><td class="r fw7">'+inr(p.amount)+'</td>'+
+            '<td>'+badge(p.mode,'ok')+'</td><td>'+esc(p.reference||'—')+'</td><td>'+esc(p.collected_by||'—')+'</td></tr>';
+        }).join('')+'</tbody></table>';
+    });
+  },
+  showForm:function(){
+    var mOpts=['CASH','ONLINE','UPI','CHEQUE','CREDIT'].map(function(m){return '<option>'+m+'</option>';}).join('');
+    M.open('<div class="md-hdr"><span class="md-ttl">Record Payment</span><button class="md-x" onclick="M.close()">✕</button></div>'+
+      '<div class="md-body"><div class="fx">'+
+      '<div class="fg fc"><label>Outlet *</label><div class="ss-wrap"><input type="search" id="payOutQ" placeholder="Search outlet…"></div>'+
+      '<input type="hidden" id="payOutId"></div>'+
+      '<div class="fg"><label>Date</label><input type="date" id="payDate" value="'+todayISO()+'"></div>'+
+      '<div class="fg"><label>Amount (₹) *</label><input type="number" id="payAmt" min="0"></div>'+
+      '<div class="fg"><label>Mode *</label><select id="payMode">'+mOpts+'</select></div>'+
+      '<div class="fg"><label>Bill No (optional)</label><input type="text" id="payBill" placeholder="DMS/26-27/0001"></div>'+
+      '<div class="fg"><label>Reference</label><input type="text" id="payRef" placeholder="UPI ref, cheque no…"></div>'+
+      '<div class="fg"><label>Collected By</label><input type="text" id="payBy"></div>'+
+      '</div></div><div class="md-foot"><button class="btn btn-sec" onclick="M.close()">Cancel</button>'+
+      '<button class="btn btn-ok" onclick="PAY.submit()">✅ Record</button></div>','sm');
+    OQ.init('payOutQ','payOutId',null,null);
+  },
+  submit:function(){
+    var outletId=(el('payOutId')||{}).value, amt=Number((el('payAmt')||{}).value||0);
+    if(!outletId){ T.er('Select an outlet'); return; }
+    if(!amt){ T.er('Amount must be > 0'); return; }
+    var input={outletId:outletId,paymentDate:(el('payDate')||{}).value,amount:amt,mode:(el('payMode')||{}).value,
+      billNo:(el('payBill')||{}).value||'',reference:(el('payRef')||{}).value||'',collectedBy:(el('payBy')||{}).value||''};
+    API.call('api_recordPayment',[input],function(r){ T.ok('Payment '+r.paymentId+' recorded: '+inr(amt)); M.close(); PAY.load(); });
+  }
+};
+</script>
+<script>
+'use strict';
+/* ═══════════════════════════════════════════════════════════════
+   PAGES continued — Purchases · Vehicle Ops · SETUP (direct import)
+═══════════════════════════════════════════════════════════════ */
+
+/* ── PURCHASES ──────────────────────────────────────────────── */
+P.purchases = function(){
+  el('content').innerHTML=
+    '<div class="card"><div class="card-hdr"><div class="card-ttl">🚚 Purchase Receipts</div>'+
+    '<button class="btn btn-pr btn-sm" onclick="PUR.showForm()">+ New Purchase</button></div>'+
+    '<div class="tw" id="pur-tbl">'+spinner()+'</div></div>';
+  PUR.load();
+};
+var PUR={
+  lines:[],
+  load:function(){
+    API.call('api_getPurchases',[80],function(rows){
+      var c=el('pur-tbl'); if(!c) return;
+      if(!rows.length){ c.innerHTML='<div class="t-empty">No purchases yet</div>'; return; }
+      c.innerHTML='<table><thead><tr><th>PO No</th><th>Date</th><th>Supplier</th><th>Invoice</th>'+
+        '<th class="r">Taxable</th><th class="r">GST</th><th class="r">Total</th></tr></thead><tbody>'+
+        rows.map(function(p){
+          return '<tr><td class="mono">'+esc(p.po_no)+'</td><td>'+dateStr(p.po_date)+'</td>'+
+            '<td>'+esc(p.supplier_name)+'</td><td>'+esc(p.invoice_no||'—')+'</td>'+
+            '<td class="r">'+inr(p.taxable_amount)+'</td><td class="r">'+inr(p.gst_amount)+'</td>'+
+            '<td class="r fw7">'+inr(p.total_amount)+'</td></tr>';
+        }).join('')+'</tbody></table>';
+    });
+  },
+  showForm:function(){
+    PUR.lines=[];
+    M.open('<div class="md-hdr"><span class="md-ttl">New Purchase Receipt</span><button class="md-x" onclick="M.close()">✕</button></div>'+
+      '<div class="md-body"><div class="fx">'+
+      '<div class="fg"><label>Supplier Name *</label><input type="text" id="poSup" placeholder="e.g. Parle Agro"></div>'+
+      '<div class="fg"><label>Date</label><input type="date" id="poDate" value="'+todayISO()+'"></div>'+
+      '<div class="fg"><label>Invoice No</label><input type="text" id="poInv" placeholder="Optional"></div>'+
+      '<div class="fg"><label>Warehouse</label><select id="poWh"><option>Godown A</option><option>Godown B</option></select></div>'+
+      '</div>'+
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin:16px 0 8px">'+
+      '<strong class="txt-sm">Products</strong><button class="btn btn-sec btn-sm" onclick="PUR.addLine()">+ Add Line</button></div>'+
+      '<div id="po-lines"><div class="t-empty">No lines yet</div></div></div>'+
+      '<div class="md-foot"><button class="btn btn-sec" onclick="M.close()">Cancel</button>'+
+      '<button class="btn btn-pr" onclick="PUR.submit()">Save Purchase</button></div>','lg');
+  },
+  addLine:function(){ PUR.lines.push({skuCode:'',qtyCases:0,freeCases:0,rateCase:0}); PUR.renderLines(); },
+  renderLines:function(){
+    var c=el('po-lines'); if(!c) return;
+    if(!PUR.lines.length){ c.innerHTML='<div class="t-empty">No lines</div>'; return; }
+    c.innerHTML='<table class="lt"><thead><tr><th>SKU Code</th><th>Qty Cases</th><th>Free Cases</th>'+
+      '<th>Rate/Case (Net ₹)</th><th></th></tr></thead><tbody>'+
+      PUR.lines.map(function(l,i){
+        return '<tr><td><input type="text" value="'+esc(l.skuCode)+'" placeholder="SKU code" onchange="PUR.lines['+i+'].skuCode=this.value"></td>'+
+          '<td><input class="r" type="number" min="0" value="'+l.qtyCases+'" onchange="PUR.lines['+i+'].qtyCases=Number(this.value)"></td>'+
+          '<td><input class="r" type="number" min="0" value="'+l.freeCases+'" onchange="PUR.lines['+i+'].freeCases=Number(this.value)"></td>'+
+          '<td><input class="r" type="number" min="0" step="0.01" value="'+l.rateCase+'" onchange="PUR.lines['+i+'].rateCase=Number(this.value)"></td>'+
+          '<td><button class="btn-ic" style="color:var(--err)" onclick="PUR.lines.splice('+i+',1);PUR.renderLines()">✕</button></td></tr>';
+      }).join('')+'</tbody></table>';
+  },
+  submit:function(){
+    var sup=(el('poSup')||{}).value;
+    if(!sup){ T.er('Supplier name required'); return; }
+    var valid=PUR.lines.filter(function(l){return l.skuCode&&l.qtyCases>0&&l.rateCase>0;});
+    if(!valid.length){ T.er('Add at least one valid line'); return; }
+    var input={supplierName:sup,poDate:(el('poDate')||{}).value,invoiceNo:(el('poInv')||{}).value||'',
+      warehouse:(el('poWh')||{}).value||'Godown A',lines:valid};
+    API.call('api_createPurchase',[input],function(r){ T.ok('Purchase '+r.poNo+' saved: '+inr(r.totals.grandTotal)); M.close(); PUR.load(); });
+  }
+};
+
+/* ── VEHICLE OPS ────────────────────────────────────────────── */
+P.vehicleOps = function(){
+  el('content').innerHTML='<div class="grid3">'+
+    ['Rajgad','Sinhgad','Purandar'].map(function(v){
+      return '<div class="veh-card" onclick="VOP.showStock(\''+v+'\')">'+
+        '<div class="veh-name">🚛 '+v+'</div>'+
+        '<div class="veh-stats">'+
+          '<button class="btn btn-sec btn-sm" onclick="event.stopPropagation();VOP.loadOut(\''+v+'\')">Load Out</button>'+
+          '<button class="btn btn-sec btn-sm" onclick="event.stopPropagation();VOP.loadIn(\''+v+'\')">Load In</button>'+
+        '</div></div>';
+    }).join('')+'</div>';
+};
+var VOP={
+  lines:[],
+  showStock:function(v){
+    API.call('api_getStockByLocation',[v],function(pos){
+      M.open('<div class="md-hdr"><span class="md-ttl">🚛 '+esc(v)+' — Stock</span><button class="md-x" onclick="M.close()">✕</button></div>'+
+        '<div class="md-body"><table><thead><tr><th>Product</th><th class="r">Cases</th></tr></thead><tbody>'+
+        (pos.length?pos.map(function(r){ return '<tr><td>'+esc(r.item_name)+'</td><td class="r"><strong style="color:'+(r.qty_cases<5?'var(--err)':'var(--ok)')+'">'+r.qty_cases+'</strong></td></tr>'; }).join(''):emptyRow('No stock',2))+
+        '</tbody></table></div><div class="md-foot"><button class="btn btn-sec" onclick="M.close()">Close</button></div>','sm');
+    });
+  },
+  loadOut:function(v){ VOP._form(v,'Load Out','api_loadOut'); },
+  loadIn:function(v){ VOP._form(v,'Load In','api_loadIn'); },
+  _form:function(v,title,apiFn){
+    VOP.lines=[]; VOP._apiFn=apiFn; VOP._veh=v;
+    M.open('<div class="md-hdr"><span class="md-ttl">'+esc(title)+' — '+esc(v)+'</span><button class="md-x" onclick="M.close()">✕</button></div>'+
+      '<div class="md-body"><div id="vop-lines"><div class="t-empty">Click + to add SKU</div></div>'+
+      '<button class="btn btn-sec btn-sm" style="margin-top:10px" onclick="VOP.addLine()">+ Add SKU</button></div>'+
+      '<div class="md-foot"><button class="btn btn-sec" onclick="M.close()">Cancel</button>'+
+      '<button class="btn btn-pr" onclick="VOP.submit()">Confirm</button></div>','sm');
+  },
+  addLine:function(){ VOP.lines.push({skuCode:'',qtyCases:0}); VOP.renderLines(); },
+  renderLines:function(){
+    var c=el('vop-lines'); if(!c) return;
+    c.innerHTML=VOP.lines.map(function(l,i){
+      return '<div class="row" style="margin-bottom:8px"><input type="text" placeholder="SKU code" value="'+esc(l.skuCode)+'" onchange="VOP.lines['+i+'].skuCode=this.value" style="flex:2;padding:6px 9px;border:1.5px solid var(--border);border-radius:6px">'+
+        '<input type="number" min="0" placeholder="Cases" value="'+l.qtyCases+'" onchange="VOP.lines['+i+'].qtyCases=Number(this.value)" style="flex:1;padding:6px 9px;border:1.5px solid var(--border);border-radius:6px"></div>';
+    }).join('');
+  },
+  submit:function(){
+    var valid=VOP.lines.filter(function(l){return l.skuCode&&l.qtyCases>0;});
+    if(!valid.length){ T.er('Add at least one valid line'); return; }
+    API.call(VOP._apiFn,[{vehicle:VOP._veh,lines:valid,date:new Date().toISOString()}],function(){
+      T.ok('Recorded for '+VOP._veh); M.close();
+    });
+  }
+};
+
+/* ── SETUP & IMPORT (Direct — No Staging Sheets) ───────────── */
+P.setup = function(){
+  el('content').innerHTML=
+    '<div class="setup-card">'+
+    '<h2 style="font-size:17px;margin-bottom:6px">⚙️ Setup &amp; Data Import</h2>'+
+    '<p class="txt-sm txt-2" style="margin-bottom:18px">Everything imports directly through this page — no staging sheets, no manual copy-paste.</p>'+
+
+    '<div class="setup-step">'+
+      '<div class="setup-num" id="step1-num">1</div>'+
+      '<div style="flex:1">'+
+        '<div class="setup-ttl">Seed Products &amp; Standard Rates</div>'+
+        '<div class="setup-desc">139 SKUs + DayBook-derived standard rates are embedded in the app. One click to load.</div>'+
+        '<button class="btn btn-pr btn-sm" onclick="SETUP.runSeed()" id="seed-btn">🌱 Seed Products &amp; Rates</button>'+
+        '<div id="seed-result" class="txt-xs" style="margin-top:8px"></div>'+
+      '</div></div>'+
+
+    '<div class="setup-step">'+
+      '<div class="setup-num" id="step2-num">2</div>'+
+      '<div style="flex:1">'+
+        '<div class="setup-ttl">Import Outlets from CSV</div>'+
+        '<div class="setup-desc">Select your Outlet_Master_Clean.csv file. It is parsed in your browser and sent directly to the database in batches — no staging sheet required.</div>'+
+        '<input type="file" id="outlet-file" accept=".csv" style="margin-bottom:8px;font-size:12px">'+
+        '<div><button class="btn btn-pr btn-sm" onclick="SETUP.importOutlets()" id="outlet-import-btn">📥 Import Outlets</button></div>'+
+        '<div class="prog-wrap" id="outlet-prog-wrap" style="display:none"><div class="prog-bar" id="outlet-prog" style="width:0%"></div></div>'+
+        '<div id="outlet-result" class="txt-xs" style="margin-top:8px"></div>'+
+      '</div></div>'+
+
+    '<div class="setup-step">'+
+      '<div class="setup-num" id="step3-num">3</div>'+
+      '<div style="flex:1">'+
+        '<div class="setup-ttl">Import DayBook Archive (May–Jun 2026)</div>'+
+        '<div class="setup-desc">Paste your Tally "Sales Register" export into a sheet named <code>_DAYBOOK_RAW</code> in this spreadsheet, then click below.</div>'+
+        '<button class="btn btn-pr btn-sm" onclick="SETUP.importArchive()">📦 Import DayBook Archive</button>'+
+        '<div id="archive-result" class="txt-xs" style="margin-top:8px"></div>'+
+      '</div></div>'+
+
+    '<div class="setup-step">'+
+      '<div class="setup-num done">✓</div>'+
+      '<div style="flex:1">'+
+        '<div class="setup-ttl">Start Selling</div>'+
+        '<div class="setup-desc">Once products, rates and outlets are loaded, go to New Sale Order.</div>'+
+        '<button class="btn btn-ok btn-sm" onclick="Nav.go(\'new-sale\')">➕ Create First Sale</button>'+
+      '</div></div>'+
+    '</div>';
+};
+
+var SETUP={
+  runSeed:function(){
+    var btn=el('seed-btn'); btn.disabled=true; btn.textContent='⏳ Seeding…';
+    API.call('api_runSetup',[],function(r){
+      btn.disabled=false; btn.textContent='🌱 Seed Products & Rates';
+      el('step1-num').className='setup-num done'; el('step1-num').textContent='✓';
+      el('seed-result').innerHTML='<span class="txt-ok">✅ '+r.skus+' SKUs, '+r.mapRows+' DayBook mappings, '+r.rates+' standard rates seeded'+(r.skusSkipped?' ('+r.skusSkipped+' already existed)':'')+'</span>';
+      T.ok('Products & rates seeded successfully!');
+    },function(e){ btn.disabled=false; btn.textContent='🌱 Seed Products & Rates'; T.er(e); });
+  },
+
+  importOutlets:function(){
+    var fileInput=el('outlet-file');
+    if(!fileInput.files.length){ T.er('Select a CSV file first'); return; }
+    var file=fileInput.files[0];
+    var reader=new FileReader();
+    var btn=el('outlet-import-btn');
+    btn.disabled=true; btn.textContent='⏳ Reading file…';
+    reader.onload=function(e){
+      var rows=SETUP._parseCsv(e.target.result);
+      if(!rows.length){ T.er('No rows found in CSV'); btn.disabled=false; btn.textContent='📥 Import Outlets'; return; }
+      SETUP._importBatches(rows,0,{ins:0,skip:0,errs:[]});
+    };
+    reader.readAsText(file);
+  },
+
+  _parseCsv:function(text){
+    var lines=text.split(/\r?\n/).filter(function(l){return l.trim();});
+    if(!lines.length) return [];
+    var headers=SETUP._csvLine(lines[0]).map(function(h){return h.trim().toLowerCase();});
+    var idx={
+      outlet_id:headers.indexOf('outlet_id'), outlet_name:headers.indexOf('outlet_name'),
+      area:headers.indexOf('area'), beat:headers.indexOf('beat'),
+      outlet_type:headers.indexOf('outlet_type'), mobile:headers.indexOf('mobile'),
+      gstn:headers.indexOf('gstn'), lat:headers.indexOf('lat'), lng:headers.indexOf('lng'),
+      pincode:headers.indexOf('pincode'), active:headers.indexOf('active')
+    };
+    var rows=[];
+    for(var i=1;i<lines.length;i++){
+      var cols=SETUP._csvLine(lines[i]);
+      if(!cols[idx.outlet_id]) continue;
+      rows.push([
+        cols[idx.outlet_id]||'', cols[idx.outlet_name]||'', cols[idx.area]||'',
+        cols[idx.beat]||'', cols[idx.outlet_type]||'', cols[idx.mobile]||'',
+        cols[idx.gstn]||'', parseFloat(cols[idx.lat])||0, parseFloat(cols[idx.lng])||0,
+        cols[idx.pincode]||'', (cols[idx.active]||'TRUE').toUpperCase()!=='FALSE'
+      ]);
+    }
+    return rows;
+  },
+  _csvLine:function(line){
+    var result=[],cur='',inQ=false;
+    for(var i=0;i<line.length;i++){
+      var c=line[i];
+      if(c==='"'){ inQ=!inQ; }
+      else if(c===','&&!inQ){ result.push(cur); cur=''; }
+      else cur+=c;
+    }
+    result.push(cur);
+    return result;
+  },
+  _importBatches:function(rows,offset,acc){
+    var BATCH=100;
+    var batch=rows.slice(offset,offset+BATCH);
+    if(!batch.length){
+      el('outlet-import-btn').disabled=false; el('outlet-import-btn').textContent='📥 Import Outlets';
+      el('outlet-prog-wrap').style.display='none';
+      el('step2-num').className='setup-num done'; el('step2-num').textContent='✓';
+      el('outlet-result').innerHTML='<span class="txt-ok">✅ '+acc.ins+' outlets imported'+(acc.skip?', '+acc.skip+' skipped (duplicates)':'')+'</span>';
+      T.ok('Outlet import complete: '+acc.ins+' imported!');
+      return;
+    }
+    var pct=Math.round((offset/rows.length)*100);
+    el('outlet-prog-wrap').style.display='block';
+    el('outlet-prog').style.width=pct+'%';
+    el('outlet-import-btn').textContent='⏳ Importing… '+offset+'/'+rows.length;
+    API.call('api_importOutletsBatch',[batch],function(r){
+      acc.ins+=r.inserted; acc.skip+=r.skipped;
+      SETUP._importBatches(rows,offset+BATCH,acc);
+    },function(e){ T.er('Batch error at row '+offset+': '+e); el('outlet-import-btn').disabled=false; el('outlet-import-btn').textContent='📥 Import Outlets'; });
+  },
+
+  importArchive:function(){
+    T.if('Importing DayBook archive…');
+    API.call('api_importDaybookArchive',[],function(r){
+      el('step3-num').className='setup-num done'; el('step3-num').textContent='✓';
+      el('archive-result').innerHTML='<span class="txt-ok">✅ '+r.inserted+' bills, '+r.items+' items imported ('+r.skipped+' skipped)</span>';
+      T.ok('Archive import complete: '+r.inserted+' bills');
+    },function(e){ el('archive-result').innerHTML='<span class="txt-er">❌ '+esc(e)+'</span>'; T.er(e); });
+  }
+};
+
+/* ── APP BOOTSTRAP ──────────────────────────────────────────── */
+(function(){
+  el('topbar-date').textContent=new Date().toLocaleDateString('en-IN',{weekday:'short',day:'2-digit',month:'short',year:'numeric'});
+  API.call('api_appConfig',[],function(cfg){
+    State.set('config',cfg);
+    el('sb-info').innerHTML=esc(cfg.app.COMPANY)+'<br>'+esc(cfg.period.CURRENT_LABEL);
+  },function(){ T.er('Backend connection failed. Check deployment.'); });
+  Nav.go('dashboard');
+})();
+</script>

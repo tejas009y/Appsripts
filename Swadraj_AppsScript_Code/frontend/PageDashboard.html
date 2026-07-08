@@ -1,0 +1,60 @@
+<script>
+  registerPage('dashboard', function (main) {
+    main.innerHTML =
+      '<div class="eyebrow">Overview</div>' +
+      '<div class="page-title">Dashboard</div>' +
+      '<div class="page-subtitle">Live figures — no manual refresh needed, reopen this tab any time.</div>' +
+      '<div id="dash-kpis" class="kpi-grid"><div class="empty-state">Loading dashboard…</div></div>' +
+      '<div class="grid-2">' +
+        '<div class="card"><div class="section-title">Vehicle-wise Today</div><div id="dash-vehicles"></div></div>' +
+        '<div class="card"><div class="section-title">Top Outstanding Outlets</div><div id="dash-outstanding"></div></div>' +
+      '</div>' +
+      '<div class="card"><div class="section-title">Low Stock Alerts <span class="count" id="lowstock-count"></span></div><div id="dash-lowstock"></div></div>';
+
+    call('api_getDashboardSummary').then(function (d) {
+      document.getElementById('dash-kpis').innerHTML =
+        kpiCard('Bills Today', d.billsToday, '') +
+        kpiCard("Today's Sales", fmtCurrency(d.totalSalesToday), '') +
+        kpiCard('Collected Today', fmtCurrency(d.cashCollectedToday), 'good') +
+        kpiCard('Total Outstanding', fmtCurrency(d.totalOutstanding), 'warn') +
+        kpiCard('Over Credit Limit', d.overLimitCount, d.overLimitCount > 0 ? 'danger' : '') +
+        kpiCard('Low Stock SKUs', d.lowStockCount, d.lowStockCount > 0 ? 'warn' : '') +
+        kpiCard('Pending Cheques', d.pendingChequesCount, d.pendingChequesCount > 0 ? 'warn' : '');
+
+      document.getElementById('lowstock-count').textContent = d.lowStockCount;
+
+      document.getElementById('dash-vehicles').innerHTML = d.vehicleSummary.length ?
+        '<table><thead><tr><th>Vehicle</th><th>Session</th><th>Bills</th><th>Sales</th><th>Collected</th></tr></thead><tbody>' +
+        d.vehicleSummary.map(function (v) {
+          const sessionBadge = v.sessionStatus === 'Open' ? '<span class="badge ok">Open</span>' :
+            v.sessionStatus === 'Closed' ? '<span class="badge draft">Closed</span>' : '<span class="badge unassigned">Not Opened</span>';
+          return '<tr><td>' + escapeHtml(v.vehicleName) + '</td><td>' + sessionBadge + '</td><td class="num">' + v.billsToday +
+            '</td><td class="num">' + fmtCurrency(v.sales) + '</td><td class="num">' + fmtCurrency(v.collected) + '</td></tr>';
+        }).join('') + '</tbody></table>'
+        : '<div class="empty-state">No vehicles configured yet.</div>';
+
+      document.getElementById('dash-outstanding').innerHTML = d.topOutstanding.length ?
+        '<table><thead><tr><th>Outlet</th><th>Balance</th><th></th></tr></thead><tbody>' +
+        d.topOutstanding.map(function (o) {
+          return '<tr><td>' + escapeHtml(o.Outlet_Name) + '</td><td class="num">' + fmtCurrency(o.Balance) + '</td>' +
+            '<td>' + (o.OverLimit ? '<span class="badge negative">Over Limit</span>' : '') + '</td></tr>';
+        }).join('') + '</tbody></table>'
+        : '<div class="empty-state"><div class="icon">✓</div>No outstanding balances.</div>';
+
+      document.getElementById('dash-lowstock').innerHTML = d.lowStockItems.length ?
+        '<table><thead><tr><th>Warehouse</th><th>Product</th><th>Saleable Stock</th></tr></thead><tbody>' +
+        d.lowStockItems.map(function (r) {
+          const cls = Number(r.Saleable_Pieces) <= 0 ? 'negative' : 'low';
+          return '<tr><td>' + escapeHtml(r.Warehouse_ID) + '</td><td>' + escapeHtml(r.Product_Name) + '</td>' +
+            '<td><span class="badge ' + cls + '">' + r.Saleable_Pieces + ' pcs</span></td></tr>';
+        }).join('') + '</tbody></table>'
+        : '<div class="empty-state">No low-stock items right now.</div>';
+    }).catch(function (err) {
+      document.getElementById('dash-kpis').innerHTML = '<div class="empty-state">Could not load dashboard: ' + escapeHtml(err.message || err) + '</div>';
+    });
+
+    function kpiCard(label, value, tone) {
+      return '<div class="kpi-card ' + (tone || '') + '"><div class="label">' + label + '</div><div class="value">' + value + '</div></div>';
+    }
+  });
+</script>

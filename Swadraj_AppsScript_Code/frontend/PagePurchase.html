@@ -1,0 +1,23 @@
+<script>
+  registerPage('purchase', function (main) {
+    main.innerHTML =
+      '<div class="eyebrow">Operations</div>' +
+      '<div class="page-title">Purchase Orders</div>' +
+      '<div class="page-subtitle">Free Goods (Buy-Get-Free) schemes here are what make items eligible to be given free in Sales/Billing.</div>' +
+      '<div class="card"><div class="section-title">Recent Purchase Orders <span class="count" id="po-count"></span></div><div id="po-table"></div></div>';
+
+    call('api_listPurchaseOrders', {}).then(function (rows) {
+      document.getElementById('po-count').textContent = rows.length;
+      document.getElementById('po-table').innerHTML = rows.length ?
+        '<table><thead><tr><th>PO No.</th><th>Date</th><th>Supplier</th><th>Status</th><th>Grand Total</th></tr></thead><tbody>' +
+        rows.map(function (po) {
+          const cls = po.Status === 'Received' ? 'received' : (po.Status === 'Draft' ? 'draft' : 'pending');
+          return '<tr><td>' + escapeHtml(po.PO_No) + '</td><td>' + fmtDate(po.PO_Date) + '</td><td>' + escapeHtml(po.Supplier_Name) + '</td>' +
+            '<td><span class="badge ' + cls + '">' + escapeHtml(po.Status) + '</span></td><td class="num">' + fmtCurrency(po.Grand_Total) + '</td></tr>';
+        }).join('') + '</tbody></table>'
+        : '<div class="empty-state">No purchase orders yet.</div>';
+    }).catch(function (err) {
+      document.getElementById('po-table').innerHTML = '<div class="empty-state">Error: ' + escapeHtml(err.message || err) + '</div>';
+    });
+  });
+</script>

@@ -1,0 +1,22 @@
+<script>
+  registerPage('payroll', function (main) {
+    main.innerHTML =
+      '<div class="eyebrow">Finance</div>' +
+      '<div class="page-title">Payroll</div>' +
+      '<div class="page-subtitle">Gross wage = (Present Days ÷ Days in Month) × Monthly Wage.</div>' +
+      '<div class="card"><div class="section-title">Employees <span class="count" id="emp-count"></span></div><div id="emp-table"></div></div>';
+
+    call('api_listEmployees').then(function (rows) {
+      document.getElementById('emp-count').textContent = rows.length;
+      document.getElementById('emp-table').innerHTML = rows.length ?
+        '<table><thead><tr><th>Name</th><th>Role</th><th>Department</th><th>Monthly Wage</th></tr></thead><tbody>' +
+        rows.map(function (e) {
+          return '<tr><td>' + escapeHtml(e.Name) + '</td><td>' + escapeHtml(e.Role) + '</td>' +
+            '<td class="muted">' + escapeHtml(e.Department) + '</td><td class="num">' + fmtCurrency(e.Monthly_Wage) + '</td></tr>';
+        }).join('') + '</tbody></table>'
+        : '<div class="empty-state">No employees added yet.</div>';
+    }).catch(function (err) {
+      document.getElementById('emp-table').innerHTML = '<div class="empty-state">Error: ' + escapeHtml(err.message || err) + '</div>';
+    });
+  });
+</script>

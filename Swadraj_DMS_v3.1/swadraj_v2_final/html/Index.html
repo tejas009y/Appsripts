@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Swadraj DMS ERP</title>
+<?!= include('Styles') ?>
+</head>
+<body>
+<div id="app">
+
+<!-- ══════════════ SIDEBAR ══════════════════════════════════ -->
+<nav id="sidebar">
+  <div class="sb-logo">
+    <div class="sb-icon">🏭</div>
+    <div>
+      <div class="sb-title">Swadraj DMS</div>
+      <div class="sb-ver">v3.1 · Pimpri-Chinchwad</div>
+    </div>
+  </div>
+  <div class="sb-nav">
+    <div class="sb-grp">Overview</div>
+    <button class="sb-btn on" data-page="dashboard"><span class="ic">📊</span><span class="lbl">Dashboard</span></button>
+
+    <div class="sb-grp">Sales</div>
+    <button class="sb-btn" data-page="new-sale"><span class="ic">➕</span><span class="lbl">New Sale Order</span></button>
+    <button class="sb-btn" data-page="sales"><span class="ic">🧾</span><span class="lbl">Sales Register</span></button>
+    <button class="sb-btn" data-page="payments"><span class="ic">💰</span><span class="lbl">Payments</span></button>
+    <button class="sb-btn" data-page="archive"><span class="ic">📦</span><span class="lbl">Archive May–Jun</span></button>
+
+    <div class="sb-grp">Inventory</div>
+    <button class="sb-btn" data-page="stock"><span class="ic">📋</span><span class="lbl">Stock Position</span></button>
+    <button class="sb-btn" data-page="purchases"><span class="ic">🚚</span><span class="lbl">Purchases</span></button>
+    <button class="sb-btn" data-page="vehicle-ops"><span class="ic">🚛</span><span class="lbl">Vehicle Ops</span></button>
+
+    <div class="sb-grp">Masters</div>
+    <button class="sb-btn" data-page="outlets"><span class="ic">🏪</span><span class="lbl">Outlets</span></button>
+    <button class="sb-btn" data-page="products"><span class="ic">📦</span><span class="lbl">Products / SKU</span></button>
+    <button class="sb-btn" data-page="std-rates"><span class="ic">💲</span><span class="lbl">Standard Rates</span></button>
+
+    <div class="sb-grp">Setup</div>
+    <button class="sb-btn" data-page="setup"><span class="ic">⚙️</span><span class="lbl">Setup & Import</span></button>
+  </div>
+  <div class="sb-foot">
+    <div class="sb-foot-txt" id="sb-info">Swadraj Agencies<br>Loading…</div>
+  </div>
+</nav>
+
+<!-- ══════════════ MAIN ══════════════════════════════════════ -->
+<div id="main">
+  <header id="topbar">
+    <button class="btn-ic" onclick="S.toggleSidebar()" title="Menu" style="flex-shrink:0">☰</button>
+    <div class="tb-page" id="topbar-title">Dashboard</div>
+    <div class="tb-date" id="topbar-date"></div>
+    <button class="tb-pill" onclick="Nav.go('new-sale')">➕ New Sale</button>
+  </header>
+  <div id="content">
+    <div class="ld"><div class="spin"></div><div>Loading Swadraj DMS…</div></div>
+  </div>
+</div>
+
+</div><!-- #app -->
+<div id="modal-root"></div>
+<div id="tc"></div>
+
+<?!= include('AppLogic') ?>
+</body>
+</html>

@@ -1,0 +1,355 @@
+<script>
+  /**
+   * JavaScript.html — Swadraj Ops Console (vanilla translation)
+   * ---------------------------------------------------------------------
+   * Same visual system and interactions as the React reference build,
+   * written in plain JS for Apps Script HtmlService (no build step / no
+   * framework runtime). Every render function returns an HTML string that
+   * gets written to a container — a minimal, dependency-free "components"
+   * pattern rather than a full framework.
+   *
+   * DATA SOURCE: the `DATA` object below is representative sample data,
+   * exactly matching the shape of your real tables (MASTER_VEHICLE_STOCK,
+   * MASTER_BEATS, VEHICLE_SESSION, DASHBOARD_SUMMARY). Every place that
+   * reads from it is marked "TODO(wire-backend)" — swap those for
+   * `google.script.run.withSuccessHandler(...).apiGetXxx()` calls once
+   * the corresponding server functions exist (stubs provided in Code.gs).
+   * ---------------------------------------------------------------------
+   */
+  (function () {
+    'use strict';
+
+    // ---- Icons (minimal inline SVG, stroke-based to match the reference) --
+    var ICON = {
+      dashboard: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>',
+      truck: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="1" y="6" width="14" height="10" rx="1"/><path d="M15 9h4l3 3v4h-7z"/><circle cx="6" cy="19" r="1.6"/><circle cx="17.5" cy="19" r="1.6"/></svg>',
+      route: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="5" r="2.2"/><path d="M8 19h5a4 4 0 0 0 4-4V9a4 4 0 0 0-4-4h-1"/></svg>',
+      clipboard: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="5" y="4" width="14" height="17" rx="1.5"/><rect x="8.5" y="2" width="7" height="3.5" rx="1"/><path d="M8.5 11h7M8.5 15h5"/></svg>',
+      trendUp: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M3 17l6-6 4 4 8-8"/><path d="M15 7h6v6"/></svg>',
+      trendDown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M3 7l6 6 4-4 8 8"/><path d="M15 17h6v-6"/></svg>',
+      wallet: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M15 14h3"/></svg>',
+      receipt: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6"/></svg>',
+      warehouse: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M3 21V10l9-5 9 5v11"/><path d="M7 21v-7h10v7"/></svg>',
+      mapPin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 21s7-6.5 7-11.5A7 7 0 1 0 5 9.5C5 14.5 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.2"/></svg>',
+      arrowRight: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M5 12h14M13 6l6 6-6 6"/></svg>',
+      chevronRight: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M9 6l6 6-6 6"/></svg>',
+      close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M6 6l12 12M18 6L6 18"/></svg>'
+    };
+
+    // ---- Sample data — TODO(wire-backend): replace with real fetches ------
+    var DATA = {
+      dashboardSummary: {
+        Date: '08 Jul 2026', Sales: 486200, Purchase: 312400, Cash: 118600, Online: 96200,
+        Cheque: 42000, Credit: 229400, Outstanding: 641800, WarehouseValue: 2140000,
+        VehicleValue: 386500, Expenses: 18400, Returns: 9600, FreeGoods: 5200, Profit: 74300
+      },
+      vehicleStock: [
+        { Vehicle_ID: 'MH14AB1234', SKU_ID: 'FRT-MNG-200ML', Qty_Pieces: 480, Available_Pieces: 420, Standard_Rate: 12, Inventory_Value: 5760, Last_Load_Date: '08 Jul 2026, 06:40' },
+        { Vehicle_ID: 'MH14AB1234', SKU_ID: 'BLY-WTR-1L', Qty_Pieces: 960, Available_Pieces: 960, Standard_Rate: 20, Inventory_Value: 19200, Last_Load_Date: '08 Jul 2026, 06:40' },
+        { Vehicle_ID: 'MH14CD5678', SKU_ID: 'APY-FZ-250ML', Qty_Pieces: 720, Available_Pieces: 600, Standard_Rate: 15, Inventory_Value: 10800, Last_Load_Date: '08 Jul 2026, 06:55' },
+        { Vehicle_ID: 'MH14CD5678', SKU_ID: 'BLY-WTR-500ML', Qty_Pieces: 1080, Available_Pieces: 880, Standard_Rate: 14, Inventory_Value: 15120, Last_Load_Date: '08 Jul 2026, 06:55' },
+        { Vehicle_ID: 'MH14EF9012', SKU_ID: 'FRT-MNG-1L', Qty_Pieces: 240, Available_Pieces: 200, Standard_Rate: 42, Inventory_Value: 10080, Last_Load_Date: '08 Jul 2026, 07:05' }
+      ],
+      beats: [
+        { Beat_ID: 'PUN-BAN-01', Beat_Name: 'Baner', City: 'Pune', Area: 'West', Vehicle: 'MH14AB1234', Salesman: 'Rahul', Working_Days: 'Mon Tue Thu Sat', Status: 'Active' },
+        { Beat_ID: 'PUN-TTW-02', Beat_Name: 'Tathawade', City: 'Pune', Area: 'West', Vehicle: 'MH14CD5678', Salesman: 'Sandeep', Working_Days: 'Mon Wed Fri', Status: 'Active' },
+        { Beat_ID: 'PUN-RVT-03', Beat_Name: 'Ravet', City: 'Pune', Area: 'North', Vehicle: 'MH14CD5678', Salesman: 'Sandeep', Working_Days: 'Tue Thu Sat', Status: 'Active' },
+        { Beat_ID: 'PCM-CHW-04', Beat_Name: 'Chinchwad', City: 'Pimpri-Chinchwad', Area: 'Central', Vehicle: 'MH14EF9012', Salesman: 'Vikas', Working_Days: 'Mon-Sat', Status: 'Active' },
+        { Beat_ID: 'PCM-NGD-05', Beat_Name: 'Nigdi', City: 'Pimpri-Chinchwad', Area: 'North', Vehicle: 'MH14EF9012', Salesman: 'Vikas', Working_Days: 'Wed Fri', Status: 'Inactive' }
+      ],
+      vehicleSessions: [
+        { Session_ID: 'VS-20260708-01', Vehicle_ID: 'MH14AB1234', Salesman_ID: 'Rahul', Date: '08 Jul 2026', Opening_Load_Value: 42000, Additional_Load: 6000, Sales_Value: 31400, Returns_Value: 1200, Damage_Value: 300, Closing_Stock_Value: 15100, Cash: 14200, Online: 9800, Cheque: 0, Credit: 7400, Status: 'Open' },
+        { Session_ID: 'VS-20260708-02', Vehicle_ID: 'MH14CD5678', Salesman_ID: 'Sandeep', Date: '08 Jul 2026', Opening_Load_Value: 38500, Additional_Load: 0, Sales_Value: 27800, Returns_Value: 800, Damage_Value: 0, Closing_Stock_Value: 9900, Cash: 11000, Online: 6200, Cheque: 5000, Credit: 5600, Status: 'Reconciling' },
+        { Session_ID: 'VS-20260707-01', Vehicle_ID: 'MH14EF9012', Salesman_ID: 'Vikas', Date: '07 Jul 2026', Opening_Load_Value: 51000, Additional_Load: 4000, Sales_Value: 44200, Returns_Value: 2100, Damage_Value: 600, Closing_Stock_Value: 8100, Cash: 19800, Online: 12400, Cheque: 0, Credit: 12000, Status: 'Closed' }
+      ]
+    };
+
+    var STATUS_TONE = { Active: 'success', Open: 'success', Inactive: 'neutral', Closed: 'neutral', Reconciling: 'pending', Rejected: 'danger', Damaged: 'danger' };
+
+    var NAV_ITEMS = [
+      { key: 'dashboard', label: 'Dashboard', icon: 'dashboard' },
+      { key: 'stock', label: 'Vehicle Stock', icon: 'truck' },
+      { key: 'beats', label: 'Beats & Routes', icon: 'route' },
+      { key: 'sessions', label: 'Vehicle Sessions', icon: 'clipboard' }
+    ];
+
+    var state = { view: 'dashboard' };
+
+    // ---- Helpers -----------------------------------------------------------
+    function inr(n) { return '\u20B9' + Math.round(n).toLocaleString('en-IN'); }
+    function escapeHtml(str) {
+      var div = document.createElement('div');
+      div.textContent = str == null ? '' : String(str);
+      return div.innerHTML;
+    }
+    function statusPill(status) {
+      var tone = STATUS_TONE[status] || 'neutral';
+      var dot = tone === 'success' ? '<span class="pulse-dot"></span>' : '';
+      return '<span class="status-pill ' + tone + '">' + dot + escapeHtml(status) + '</span>';
+    }
+
+    // ---- Nav + telemetry rendering ------------------------------------------
+    function renderNav() {
+      var desktopHtml = NAV_ITEMS.map(function (item) {
+        return '<button class="nav-item' + (state.view === item.key ? ' active' : '') + '" data-view="' + item.key + '">' +
+          ICON[item.icon] + '<span>' + item.label + '</span></button>';
+      }).join('');
+      document.getElementById('nav-items-desktop').innerHTML = desktopHtml;
+
+      var mobileHtml = NAV_ITEMS.map(function (item) {
+        return '<button class="nav-item' + (state.view === item.key ? ' active' : '') + '" data-view="' + item.key + '">' +
+          ICON[item.icon] + '<span>' + item.label.split(' ')[0] + '</span></button>';
+      }).join('');
+      document.getElementById('bottom-tabs').innerHTML = mobileHtml;
+
+      document.querySelectorAll('[data-view]').forEach(function (btn) {
+        btn.addEventListener('click', function () { setView(btn.getAttribute('data-view')); });
+      });
+    }
+
+    function renderTelemetry() {
+      var d = DATA.dashboardSummary;
+      var activeVehicles = {};
+      DATA.vehicleSessions.forEach(function (s) { if (s.Status !== 'Closed') activeVehicles[s.Vehicle_ID] = true; });
+      var totalVehicles = {};
+      DATA.beats.forEach(function (b) { totalVehicles[b.Vehicle] = true; });
+      var activeBeats = DATA.beats.filter(function (b) { return b.Status === 'Active'; }).length;
+
+      var items = [
+        { label: 'VEHICLES ACTIVE', value: Object.keys(activeVehicles).length + ' / ' + Object.keys(totalVehicles).length },
+        { label: 'BEATS RUNNING', value: String(activeBeats) },
+        { label: 'SALES TODAY', value: inr(d.Sales) },
+        { label: 'OUTSTANDING', value: inr(d.Outstanding) },
+        { label: 'WAREHOUSE VALUE', value: inr(d.WarehouseValue) },
+        { label: 'LAST SYNC', value: 'LIVE' }
+      ];
+
+      var html = '<span class="telemetry-feed-label"><span class="pulse-dot"></span>Ops Feed</span>' +
+        items.map(function (it) {
+          return '<div class="telemetry-item"><span class="telemetry-label">' + it.label + '</span>' +
+            '<span class="telemetry-value">' + it.value + '</span></div>';
+        }).join('');
+      document.getElementById('telemetry-row').innerHTML = html;
+    }
+
+    // ---- View: Dashboard Summary ---------------------------------------------
+    function renderDashboardView() {
+      var d = DATA.dashboardSummary;
+      var total = d.Cash + d.Online + d.Cheque + d.Credit;
+      var mix = [
+        { label: 'Cash', value: d.Cash, color: 'var(--success)' },
+        { label: 'Online', value: d.Online, color: 'var(--primary)' },
+        { label: 'Cheque', value: d.Cheque, color: 'var(--info)' },
+        { label: 'Credit', value: d.Credit, color: 'var(--danger)' }
+      ];
+
+      return (
+        '<h1 class="page-title">Dashboard Summary</h1>' +
+        '<p class="page-sub">' + d.Date + ' &middot; updates the moment a document posts &mdash; no manual refresh</p>' +
+        '<div class="kpi-grid">' +
+          kpiCard('Sales', inr(d.Sales), 'vs. purchase below', '', 'trendUp') +
+          kpiCard('Purchase', inr(d.Purchase), '', '', 'trendDown') +
+          kpiCard('Profit', inr(d.Profit), '', 'success', 'wallet') +
+          kpiCard('Outstanding', inr(d.Outstanding), 'across credit customers', 'danger', 'receipt') +
+        '</div>' +
+        '<div class="two-col">' +
+          '<div class="panel animate-reveal">' +
+            '<div class="kpi-top"><span class="eyebrow">Payment Mix &mdash; Today</span><span class="font-data" style="font-size:12px;color:var(--text-muted)">' + inr(total) + '</span></div>' +
+            '<div class="mix-bar-track">' + mix.map(function (m) {
+              return '<div style="width:' + ((m.value / total) * 100) + '%;background:' + m.color + '"></div>';
+            }).join('') + '</div>' +
+            '<div class="mix-legend">' + mix.map(function (m) {
+              return '<div class="mix-legend-item"><span class="mix-dot" style="background:' + m.color + '"></span>' + m.label + '<span class="font-data" style="color:var(--text)">' + inr(m.value) + '</span></div>';
+            }).join('') + '</div>' +
+          '</div>' +
+          '<div class="panel animate-reveal">' +
+            '<span class="eyebrow">Stock Value Split</span>' +
+            '<div class="stat-row"><span class="label">' + ICON.warehouse + ' Warehouse</span><span class="value">' + inr(d.WarehouseValue) + '</span></div>' +
+            '<div class="stat-row"><span class="label">' + ICON.truck + ' On Vehicles</span><span class="value">' + inr(d.VehicleValue) + '</span></div>' +
+            '<div class="stat-row" style="font-size:12px;color:var(--text-muted)">' +
+              '<span>Returns ' + inr(d.Returns) + '</span><span>Free Goods ' + inr(d.FreeGoods) + '</span><span>Expenses ' + inr(d.Expenses) + '</span>' +
+            '</div>' +
+          '</div>' +
+        '</div>'
+      );
+    }
+
+    function kpiCard(eyebrow, value, sub, tone, icon) {
+      return '<div class="panel kpi-card animate-reveal">' +
+        '<div class="kpi-top"><span class="eyebrow">' + eyebrow + '</span>' + ICON[icon] + '</div>' +
+        '<div class="kpi-value' + (tone ? ' ' + tone : '') + '">' + value + '</div>' +
+        (sub ? '<div class="kpi-sub">' + sub + '</div>' : '') +
+      '</div>';
+    }
+
+    // ---- View: Vehicle Stock ---------------------------------------------------
+    function renderStockView() {
+      var rows = DATA.vehicleStock;
+      var desktopRows = rows.map(function (r) {
+        var pct = Math.round((r.Available_Pieces / r.Qty_Pieces) * 100);
+        return '<tr><td class="mono">' + r.Vehicle_ID + '</td><td>' + r.SKU_ID + '</td>' +
+          '<td class="right"><div class="avail-bar-wrap"><div class="avail-track"><div class="avail-fill" style="width:' + pct + '%"></div></div><span class="avail-text">' + r.Available_Pieces + '/' + r.Qty_Pieces + '</span></div></td>' +
+          '<td class="right mono-muted">' + inr(r.Standard_Rate) + '</td>' +
+          '<td class="right value">' + inr(r.Inventory_Value) + '</td>' +
+          '<td class="right mono-muted" style="font-size:11.5px">' + r.Last_Load_Date + '</td></tr>';
+      }).join('');
+
+      var cardRows = rows.map(function (r) {
+        var pct = Math.round((r.Available_Pieces / r.Qty_Pieces) * 100);
+        return '<div class="panel row-card animate-reveal">' +
+          '<div class="row-card-top"><span class="font-data" style="font-size:12px;color:var(--text-muted)">' + r.Vehicle_ID + '</span><span class="value">' + inr(r.Inventory_Value) + '</span></div>' +
+          '<div style="margin-bottom:8px;font-size:14px">' + r.SKU_ID + '</div>' +
+          '<div style="display:flex;justify-content:space-between;align-items:center">' +
+            '<div class="avail-bar-wrap"><div class="avail-track"><div class="avail-fill" style="width:' + pct + '%"></div></div><span class="avail-text">' + r.Available_Pieces + '/' + r.Qty_Pieces + '</span></div>' +
+            '<span class="font-data" style="font-size:11px;color:var(--text-muted)">' + r.Last_Load_Date + '</span>' +
+          '</div></div>';
+      }).join('');
+
+      return (
+        '<h1 class="page-title">Vehicle Stock</h1>' +
+        '<p class="page-sub">Live inventory carried on each route vehicle &middot; valued at Standard Sale Rate, not landing rate</p>' +
+        '<div class="panel data-table-wrap" style="padding:0;overflow:hidden">' +
+          '<table class="data-table"><thead><tr>' +
+            '<th>Vehicle</th><th>SKU</th><th class="right">Available / Qty</th><th class="right">Rate</th><th class="right">Inventory Value</th><th class="right">Last Load</th>' +
+          '</tr></thead><tbody>' + desktopRows + '</tbody></table>' +
+        '</div>' +
+        '<div class="card-list">' + cardRows + '</div>'
+      );
+    }
+
+    // ---- View: Beats & Routes ---------------------------------------------------
+    function renderBeatsView() {
+      var rows = DATA.beats;
+      var desktopRows = rows.map(function (r) {
+        return '<tr><td class="mono" style="color:var(--primary)">' + r.Beat_ID + '</td>' +
+          '<td>' + r.Beat_Name + ' <span style="font-size:11.5px;color:var(--text-muted)">' + ICON.mapPin + ' ' + r.City + ' &middot; ' + r.Area + '</span></td>' +
+          '<td class="mono-muted">' + r.Vehicle + '</td><td>' + r.Salesman + '</td>' +
+          '<td class="font-tech" style="font-size:11.5px;color:var(--text-muted)">' + r.Working_Days + '</td>' +
+          '<td class="right">' + statusPill(r.Status) + '</td></tr>';
+      }).join('');
+
+      var cardRows = rows.map(function (r) {
+        return '<div class="panel row-card animate-reveal">' +
+          '<div class="row-card-top"><span class="font-data" style="font-size:12px;color:var(--primary)">' + r.Beat_ID + '</span>' + statusPill(r.Status) + '</div>' +
+          '<div style="font-size:14px">' + r.Beat_Name + '</div>' +
+          '<div style="margin-bottom:8px;font-size:12px;color:var(--text-muted)">' + ICON.mapPin + ' ' + r.City + ' &middot; ' + r.Area + '</div>' +
+          '<div style="display:flex;justify-content:space-between;border-top:1px solid var(--border);padding-top:8px;font-size:12px;color:var(--text-muted)">' +
+            '<span>' + r.Salesman + ' &middot; <span class="font-data">' + r.Vehicle + '</span></span>' +
+            '<span class="font-tech" style="font-size:11px">' + r.Working_Days + '</span>' +
+          '</div></div>';
+      }).join('');
+
+      return (
+        '<h1 class="page-title">Beats & Routes</h1>' +
+        '<p class="page-sub">Every outlet references a Beat_ID &middot; route assignment by vehicle and salesman</p>' +
+        '<div class="panel data-table-wrap" style="padding:0;overflow:hidden">' +
+          '<table class="data-table"><thead><tr>' +
+            '<th>Beat ID</th><th>Name / Area</th><th>Vehicle</th><th>Salesman</th><th>Working Days</th><th class="right">Status</th>' +
+          '</tr></thead><tbody>' + desktopRows + '</tbody></table>' +
+        '</div>' +
+        '<div class="card-list">' + cardRows + '</div>'
+      );
+    }
+
+    // ---- View: Vehicle Sessions (click-to-view drawer) -----------------------------
+    function renderSessionsView() {
+      var rows = DATA.vehicleSessions.map(function (r, i) {
+        return '<button class="session-row animate-reveal" data-session-index="' + i + '">' +
+          '<div><div style="display:flex;align-items:center;gap:8px">' +
+            '<span class="font-data" style="font-size:13px;color:var(--primary)">' + r.Session_ID + '</span>' + statusPill(r.Status) +
+          '</div><div style="margin-top:2px;font-size:12.5px;color:var(--text-muted)">' + r.Vehicle_ID + ' &middot; ' + r.Salesman_ID + ' &middot; ' + r.Date + '</div></div>' +
+          '<div style="display:flex;align-items:center;gap:20px">' +
+            '<div style="text-align:right" class="hide-mobile"><div class="font-data" style="font-size:13px">' + inr(r.Sales_Value) + '</div><div style="font-size:11px;color:var(--text-muted)">sales value</div></div>' +
+            '<span class="chevron">' + ICON.chevronRight + '</span>' +
+          '</div></button>';
+      }).join('');
+
+      return (
+        '<h1 class="page-title">Vehicle Sessions</h1>' +
+        '<p class="page-sub">One Daily Session per vehicle &middot; click any row to open the full Load &rarr; Close breakdown</p>' +
+        rows
+      );
+    }
+
+    function openSessionDrawer(index) {
+      var s = DATA.vehicleSessions[index];
+      var steps = [
+        { label: 'Opening Load', value: s.Opening_Load_Value },
+        { label: 'Additional Load', value: s.Additional_Load },
+        { label: 'Sales', value: s.Sales_Value, tone: 'success' },
+        { label: 'Returns', value: -s.Returns_Value, tone: 'danger' },
+        { label: 'Damage', value: -s.Damage_Value, tone: 'danger' },
+        { label: 'Closing Stock', value: s.Closing_Stock_Value }
+      ];
+
+      var stepsHtml = steps.map(function (st) {
+        var sign = st.value < 0 ? '\u2212' : '';
+        return '<div class="flow-step"><span class="label">' + ICON.arrowRight + st.label + '</span>' +
+          '<span class="value' + (st.tone ? ' ' + st.tone : '') + '">' + sign + inr(Math.abs(st.value)) + '</span></div>';
+      }).join('');
+
+      var html =
+        '<button class="drawer-close" id="drawer-close-btn">' + ICON.close + '</button>' +
+        '<span class="eyebrow">Vehicle Daily Session</span>' +
+        '<h2 style="font-size:19px;color:var(--primary);font-family:var(--font-data);margin:4px 0 8px">' + s.Session_ID + '</h2>' +
+        '<div style="display:flex;align-items:center;gap:8px;margin-bottom:20px">' + statusPill(s.Status) +
+          '<span style="font-size:12.5px;color:var(--text-muted)">' + s.Vehicle_ID + ' &middot; ' + s.Salesman_ID + ' &middot; ' + s.Date + '</span></div>' +
+        '<div class="eyebrow" style="margin-bottom:6px">Load &rarr; Refill &rarr; Sales &rarr; Returns &rarr; Close</div>' +
+        stepsHtml +
+        '<div class="panel" style="margin-top:20px">' +
+          '<div class="eyebrow" style="margin-bottom:10px">Cash Collection Breakdown</div>' +
+          '<div class="stat-row"><span class="label">Cash</span><span class="value">' + inr(s.Cash) + '</span></div>' +
+          '<div class="stat-row"><span class="label">Online</span><span class="value">' + inr(s.Online) + '</span></div>' +
+          '<div class="stat-row"><span class="label">Cheque</span><span class="value">' + inr(s.Cheque) + '</span></div>' +
+          '<div class="stat-row"><span class="label">Credit</span><span class="value" style="color:var(--danger)">' + inr(s.Credit) + '</span></div>' +
+        '</div>';
+
+      document.getElementById('drawer').innerHTML = html;
+      document.getElementById('drawer').classList.add('open');
+      document.getElementById('drawer-backdrop').classList.add('open');
+      document.getElementById('drawer-close-btn').addEventListener('click', closeSessionDrawer);
+    }
+
+    function closeSessionDrawer() {
+      document.getElementById('drawer').classList.remove('open');
+      document.getElementById('drawer-backdrop').classList.remove('open');
+    }
+
+    // ---- Router ------------------------------------------------------------------
+    var VIEW_RENDERERS = {
+      dashboard: renderDashboardView,
+      stock: renderStockView,
+      beats: renderBeatsView,
+      sessions: renderSessionsView
+    };
+
+    function setView(key) {
+      state.view = key;
+      renderNav();
+      document.getElementById('view-root').innerHTML = VIEW_RENDERERS[key]();
+
+      if (key === 'sessions') {
+        document.querySelectorAll('[data-session-index]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            openSessionDrawer(Number(btn.getAttribute('data-session-index')));
+          });
+        });
+      }
+    }
+
+    document.addEventListener('DOMContentLoaded', function () {
+      renderNav();
+      renderTelemetry();
+      setView('dashboard');
+      document.getElementById('drawer-backdrop').addEventListener('click', closeSessionDrawer);
+
+      // TODO(wire-backend): once real api___ functions exist (see Code.gs),
+      // replace the DATA object above with something like:
+      //
+      // google.script.run.withSuccessHandler(function(result) {
+      //   DATA.dashboardSummary = result;
+      //   if (state.view === 'dashboard') setView('dashboard');
+      // }).apiGetDashboardSummary();
+    });
+  })();
+</script>

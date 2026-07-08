@@ -1,0 +1,125 @@
+<script>
+  const PAGES = {};
+  function registerPage(name, renderFn) { PAGES[name] = renderFn; }
+  function navigateTo(name) {
+    const main = document.getElementById('main');
+    main.innerHTML = '<div class="empty-state">Loading…</div>';
+    if (PAGES[name]) PAGES[name](main);
+  }
+
+  function call(fnName) {
+    const args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      google.script.run
+        .withSuccessHandler(resolve)
+        .withFailureHandler(function (err) { reject(err); })
+        [fnName].apply(null, args);
+    });
+  }
+
+  function fmtCurrency(n) {
+    n = Number(n) || 0;
+    const fixed = n.toFixed(2);
+    const parts = fixed.split('.');
+    const isNeg = parts[0].charAt(0) === '-';
+    const digits = isNeg ? parts[0].slice(1) : parts[0];
+    let formatted;
+    if (digits.length <= 3) { formatted = digits; }
+    else {
+      const last3 = digits.slice(-3);
+      const rest = digits.slice(0, -3).replace(/\B(?=(\d{2})+(?!\d))/g, ',');
+      formatted = rest + ',' + last3;
+    }
+    return (isNeg ? '-' : '') + '\u20b9' + formatted + '.' + parts[1];
+  }
+  function fmtNumber(n) { return Number(n || 0).toLocaleString('en-IN'); }
+  function fmtDate(d) {
+    if (!d) return '';
+    const dt = new Date(d);
+    if (isNaN(dt)) return String(d);
+    return ('0' + dt.getDate()).slice(-2) + '/' + ('0' + (dt.getMonth() + 1)).slice(-2) + '/' + dt.getFullYear();
+  }
+  function todayIso() {
+    const d = new Date();
+    return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+  }
+  function toast(message, type) {
+    const el = document.createElement('div');
+    el.className = 'toast' + (type ? ' ' + type : '');
+    el.textContent = message;
+    document.body.appendChild(el);
+    setTimeout(function () { el.remove(); }, 3400);
+  }
+  function escapeHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  let _productCache = null, _outletCache = null;
+  function getProductsCached() {
+    if (_productCache) return Promise.resolve(_productCache);
+    return call('api_getProducts').then(function (rows) { _productCache = rows; return rows; });
+  }
+  function getOutletsCached() {
+    if (_outletCache) return Promise.resolve(_outletCache);
+    return call('api_getOutlets').then(function (rows) { _outletCache = rows; return rows; });
+  }
+  /**
+   * Plain substring search — kept for callers that don't need the smarter
+   * initials/numeric-token matching below (e.g. simple free-text filters).
+   */
+  function searchLocal(rows, query, fields) {
+    const q = String(query || '').trim().toLowerCase();
+    if (!q) return rows.slice(0, 30);
+    const terms = q.split(/\s+/);
+    return rows.filter(function (r) {
+      const hay = fields.map(function (f) { return r[f]; }).join(' ').toLowerCase();
+      return terms.every(function (t) { return hay.indexOf(t) !== -1; });
+    }).slice(0, 30);
+  }
+
+  /**
+   * Smart search — handles three kinds of query term, so "SM CH 10" matches
+   * "Smoodh Chocolate Tetra 60ml-10rs" the way a person actually types it:
+   *   1. Numeric/alphanumeric term (e.g. "10", "60ml", "150"): substring
+   *      match against the full haystack (catches volume, MRP, pack size).
+   *   2. Short alpha term (<=3 letters, e.g. "sm", "af", "bf"): matches if
+   *      any single word in the metadata STARTS WITH it ("smoodh".startsWith("sm")),
+   *      OR if it matches the cross-word INITIALS of consecutive words
+   *      ("appy fizz" -> initials "af" -> matches "af").
+   *   3. Longer alpha term (4+ letters, e.g. "choc", "bailey"): plain
+   *      substring match, same as searchLocal.
+   * Mirrored server-side in ProductModule.gs / OutletModule.gs for parity
+   * when a server round-trip search is used instead of the cached client list.
+   */
+  function tokenizeForSearch(text) {
+    return String(text || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  }
+
+  function smartTermMatches(term, words, haystack) {
+    term = term.toLowerCase();
+    if (!term) return true;
+    if (/\d/.test(term)) return haystack.indexOf(term) !== -1;
+    if (term.length <= 3) {
+      if (words.some(function (w) { return w.indexOf(term) === 0; })) return true;
+      if (term.length >= 2 && term.length <= words.length) {
+        const initials = words.map(function (w) { return w[0]; }).join('');
+        if (initials.indexOf(term) !== -1) return true;
+      }
+      return false;
+    }
+    return haystack.indexOf(term) !== -1;
+  }
+
+  function smartSearch(rows, query, fields) {
+    const q = String(query || '').trim();
+    if (!q) return rows.slice(0, 30);
+    const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+    return rows.filter(function (r) {
+      const haystack = fields.map(function (f) { return r[f]; }).join(' ').toLowerCase();
+      const words = tokenizeForSearch(haystack);
+      return terms.every(function (t) { return smartTermMatches(t, words, haystack); });
+    }).slice(0, 30);
+  }
+</script>
